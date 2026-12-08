@@ -37,6 +37,7 @@ import {
   savedWorkflowRevision,
   type WorkflowStorage,
 } from "./workflow-saved.js";
+import { claimWorkflowsWebCard, createWorkflowsWebCard } from "./workflow-web-card.js";
 
 const STATUS_ICON: Record<string, string> = {
   pending: "·",
@@ -1969,6 +1970,139 @@ export interface NavigatorOptions {
 }
 
 /**
+ * What the navigator does to runs and saved workflows, reporting through
+ * `ui.notify`. The TUI's keys and Pi Web's card (workflow-web-card.ts) both act
+ * through these, so the two surfaces cannot drift. A thrown storage or manager
+ * error propagates to the caller, which reports it as "Workflow action failed".
+ */
+export interface NavigatorActions {
+  pause(runId: string): void;
+  stop(runId: string): void;
+  restart(runId: string): void;
+  save(runId: string): void;
+  /** True when the saved workflow was deleted. */
+  deleteSaved(workflow: SavedWorkflow): boolean;
+  /** The renamed workflow, or undefined when nothing was renamed. */
+  renameSaved(workflow: SavedWorkflow, name: string): SavedWorkflow | undefined;
+}
+
+function createNavigatorActions(
+  pi: ExtensionAPI,
+  manager: WorkflowManager,
+  model: NavigatorModel,
+  ui: ExtensionUIContext,
+  opts: NavigatorOptions,
+): NavigatorActions {
+  const getStorage = () => opts.getStorage?.() ?? opts.storage;
+  const register = (saved: SavedWorkflow) =>
+    registerSavedWorkflow(
+      pi,
+      opts.getCwd ?? (() => opts.cwd ?? process.cwd()),
+      saved,
+      opts.getManager ?? (() => manager),
+      () => getStorage()?.load(saved.name) != null,
+      () => getStorage()?.load(saved.name),
+    );
+  const runStatus = (runId: string) => model.runs().find((candidate) => candidate.runId === runId)?.status;
+  return {
+    pause(runId) {
+      const status = runStatus(runId);
+      if (status === undefined) return;
+      if (status !== "running") {
+        ui.notify(`Cannot pause ${runId}`, "warning");
+        return;
+      }
+      ui.notify(manager.pause(runId) ? `Paused ${runId}` : `Cannot pause ${runId}`, "info");
+    },
+    stop(runId) {
+      const status = runStatus(runId);
+      if (status === undefined) return;
+      if (status !== "running" && status !== "paused") {
+        ui.notify(`Cannot stop ${runId}`, "warning");
+        return;
+      }
+      ui.notify(manager.stop(runId) ? `Stopped ${runId}` : `Cannot stop ${runId}`, "info");
+    },
+    restart(runId) {
+      const run = manager.listRuns().find((candidate) => candidate.runId === runId);
+      if (!run?.script) {
+        ui.notify(`Cannot restart ${runId} (no script saved)`, "warning");
+        return;
+      }
+      try {
+        const { runId: newId } = manager.startInBackground(run.script, run.args);
+        ui.notify(`Restarted ${run.workflowName || "workflow"} as ${newId}`, "info");
+      } catch (error) {
+        ui.notify(
+          `Failed to restart ${run.workflowName || "workflow"}: ${error instanceof Error ? error.message : error}`,
+          "error",
+        );
+      }
+    },
+    save(runId) {
+      const run = manager.listRuns().find((candidate) => candidate.runId === runId);
+      const storage = getStorage();
+      if (!run?.script) ui.notify("No saved run script to save", "warning");
+      else if (!storage) ui.notify("Saving is not available (no storage)", "error");
+      else {
+        const name = run.workflowName || "workflow";
+        const availability = savedWorkflowCommandAvailability(pi, name);
+        if (!availability.ok) {
+          ui.notify(availability.message, "error");
+          return;
+        }
+        try {
+          const saved = storage.save({
+            name,
+            description: run.workflowName,
+            script: run.script,
+            location: "project",
+          });
+          const registered = register(saved);
+          ui.notify(
+            registered.ok ? `Saved /${name}` : `Saved /${name}, but ${registered.message}`,
+            registered.ok ? "info" : "error",
+          );
+        } catch (error) {
+          ui.notify(error instanceof Error ? error.message : String(error), "error");
+        }
+      }
+    },
+    deleteSaved(workflow) {
+      const result = model.deleteSaved(workflow);
+      if (result.ok) ui.notify(`Deleted /${workflow.name}`, "info");
+      else ui.notify(result.message, "error");
+      return result.ok;
+    },
+    renameSaved(workflow, name) {
+      if (name === workflow.name) {
+        ui.notify(`Kept /${workflow.name}`, "info");
+        return undefined;
+      }
+      const availability = savedWorkflowCommandAvailability(pi, name);
+      if (!availability.ok) {
+        ui.notify(availability.message, "error");
+        return undefined;
+      }
+      const result = model.renameSaved(workflow, name);
+      if (!result.ok) {
+        ui.notify(result.message, "error");
+        return undefined;
+      }
+      if (!result.workflow) {
+        ui.notify("Rename did not return a saved workflow.", "error");
+        return undefined;
+      }
+      const saved = result.workflow;
+      const registered = register(saved);
+      if (!registered.ok) ui.notify(`Renamed /${workflow.name} to /${saved.name}, but ${registered.message}`, "error");
+      else ui.notify(`Renamed /${workflow.name} to /${saved.name}`, "info");
+      return saved;
+    },
+  };
+}
+
+/**
  * Open the interactive `/workflows` navigator as a focused overlay. Resolves when
  * the user closes it (esc at the top level, or `q`).
  */
@@ -1980,10 +2114,18 @@ export function openWorkflowNavigator(
 ): Promise<void> {
   const model = new NavigatorModel(manager, () => opts.getStorage?.() ?? opts.storage);
   const state = new NavigatorState();
+  const actions = createNavigatorActions(pi, manager, model, ui, opts);
 
   return ui.custom<void>(
     (tui: TUI, theme: Theme, _keybindings, done: (r: undefined) => void) => {
       const rerender = () => tui.requestRender();
+      // Pi Web draws this request with its own card (workflow-web-card.ts); other hosts
+      // have no listener. Claimed here, in the factory's synchronous part, as Pi Web requires.
+      const webCard = createWorkflowsWebCard({ model, actions, notify: (message, type) => ui.notify(message, type) });
+      claimWorkflowsWebCard(pi, webCard);
+      const watchesAgent = (runId: string, agentId: number | undefined) =>
+        (state.kind === "detail" && runId === state.runId && agentId !== undefined && agentId === state.agentId) ||
+        webCard.watchesAgent(runId, agentId);
       const markdownTheme = getMarkdownTheme();
       const renderCache = new NavigatorTextRenderCache();
       const events = [
@@ -2015,14 +2157,7 @@ export function openWorkflowNavigator(
       let historyRenderTimer: ReturnType<typeof setTimeout> | undefined;
       let historyRenderTarget: { runId: string; agentId: number } | undefined;
       const onAgentHistory = (event: { runId: string; agentId?: number }) => {
-        if (
-          state.kind !== "detail" ||
-          event.runId !== state.runId ||
-          event.agentId === undefined ||
-          event.agentId !== state.agentId
-        ) {
-          return;
-        }
+        if (event.agentId === undefined || !watchesAgent(event.runId, event.agentId)) return;
         // Keep the newest matching target even while a redraw is already
         // scheduled. If navigation switches agents inside the coalescing window,
         // the pending redraw should follow the new agent rather than the event
@@ -2033,9 +2168,7 @@ export function openWorkflowNavigator(
           historyRenderTimer = undefined;
           const target = historyRenderTarget;
           historyRenderTarget = undefined;
-          if (target && state.kind === "detail" && target.runId === state.runId && target.agentId === state.agentId) {
-            rerender();
-          }
+          if (target && watchesAgent(target.runId, target.agentId)) rerender();
         }, 125);
         (historyRenderTimer as { unref?: () => void }).unref?.();
       };
@@ -2052,31 +2185,10 @@ export function openWorkflowNavigator(
       const act = (data: string) => {
         const key = parseKey(data);
         const snapshot = () => model.visible(state.effectiveFilter());
-        const notifyMutation = (verb: string, result: SavedWorkflowMutationResult) => {
-          if (result.ok) ui.notify(verb, "info");
-          else ui.notify(result.message, "error");
-        };
         const executeConfirmed = (action: ConfirmKind, target: ItemIdentity) => {
           if (target.kind === "run") {
-            const item = model.runs().find((candidate) => candidate.runId === target.runId);
-            if (!item) return;
-            const status = item.status;
-            if (action === "pause") {
-              if (status !== "running") {
-                ui.notify(`Cannot pause ${target.runId}`, "warning");
-                return;
-              }
-              ui.notify(
-                manager.pause(target.runId) ? `Paused ${target.runId}` : `Cannot pause ${target.runId}`,
-                "info",
-              );
-            } else if (action === "stop") {
-              if (status !== "running" && status !== "paused") {
-                ui.notify(`Cannot stop ${target.runId}`, "warning");
-                return;
-              }
-              ui.notify(manager.stop(target.runId) ? `Stopped ${target.runId}` : `Cannot stop ${target.runId}`, "info");
-            }
+            if (action === "pause") actions.pause(target.runId);
+            else if (action === "stop") actions.stop(target.runId);
             return;
           }
           if (action !== "deleteSaved") return;
@@ -2085,9 +2197,7 @@ export function openWorkflowNavigator(
             ui.notify("Saved workflow no longer exists.", "warning");
             return;
           }
-          const result = model.deleteSaved(workflow);
-          notifyMutation(`Deleted /${workflow.name}`, result);
-          if (result.ok && state.kind === "savedDetail") state.back();
+          if (actions.deleteSaved(workflow) && state.kind === "savedDetail") state.back();
         };
         try {
           // Text modes own all keystrokes. This prevents pasted text, Unicode, or
@@ -2109,30 +2219,9 @@ export function openWorkflowNavigator(
                     .saved()
                     .find((candidate) => sameIdentity(rename.target, savedIdentity(candidate)));
                   if (!workflow) ui.notify("Saved workflow no longer exists.", "warning");
-                  else if (rename.name === workflow.name) ui.notify(`Kept /${workflow.name}`, "info");
                   else {
-                    const availability = savedWorkflowCommandAvailability(pi, rename.name);
-                    if (!availability.ok) ui.notify(availability.message, "error");
-                    else {
-                      const result = model.renameSaved(workflow, rename.name);
-                      if (!result.ok) ui.notify(result.message, "error");
-                      else if (!result.workflow) ui.notify("Rename did not return a saved workflow.", "error");
-                      else {
-                        const saved = result.workflow;
-                        state.replaceSavedIdentity(rename.target, saved);
-                        const registered = registerSavedWorkflow(
-                          pi,
-                          opts.getCwd ?? (() => opts.cwd ?? process.cwd()),
-                          saved,
-                          opts.getManager ?? (() => manager),
-                          () => (opts.getStorage?.() ?? opts.storage)?.load(saved.name) != null,
-                          () => (opts.getStorage?.() ?? opts.storage)?.load(saved.name),
-                        );
-                        if (!registered.ok)
-                          ui.notify(`Renamed /${workflow.name} to /${saved.name}, but ${registered.message}`, "error");
-                        else ui.notify(`Renamed /${workflow.name} to /${saved.name}`, "info");
-                      }
-                    }
+                    const saved = actions.renameSaved(workflow, rename.name);
+                    if (saved) state.replaceSavedIdentity(rename.target, saved);
                   }
                 }
               }
@@ -2214,58 +2303,14 @@ export function openWorkflowNavigator(
             }
             case "restart": {
               const id = state.activeRunId(model, snapshot());
-              const run = id ? manager.listRuns().find((candidate) => candidate.runId === id) : undefined;
-              if (!run?.script)
-                ui.notify(id ? `Cannot restart ${id} (no script saved)` : "No run selected to restart", "warning");
-              else {
-                try {
-                  const { runId: newId } = manager.startInBackground(run.script, run.args);
-                  ui.notify(`Restarted ${run.workflowName || "workflow"} as ${newId}`, "info");
-                } catch (error) {
-                  ui.notify(
-                    `Failed to restart ${run.workflowName || "workflow"}: ${error instanceof Error ? error.message : error}`,
-                    "error",
-                  );
-                }
-              }
+              if (id) actions.restart(id);
+              else ui.notify("No run selected to restart", "warning");
               break;
             }
             case "save": {
               const id = state.activeRunId(model, snapshot());
-              const run = id ? manager.listRuns().find((candidate) => candidate.runId === id) : undefined;
-              const storage = opts.getStorage?.() ?? opts.storage;
-              if (!run?.script) ui.notify("No saved run script to save", "warning");
-              else if (!storage) ui.notify("Saving is not available (no storage)", "error");
-              else {
-                const name = run.workflowName || "workflow";
-                const availability = savedWorkflowCommandAvailability(pi, name);
-                if (!availability.ok) {
-                  ui.notify(availability.message, "error");
-                  break;
-                }
-                try {
-                  const saved = storage.save({
-                    name,
-                    description: run.workflowName,
-                    script: run.script,
-                    location: "project",
-                  });
-                  const registered = registerSavedWorkflow(
-                    pi,
-                    opts.getCwd ?? (() => opts.cwd ?? process.cwd()),
-                    saved,
-                    opts.getManager ?? (() => manager),
-                    () => (opts.getStorage?.() ?? opts.storage)?.load(saved.name) != null,
-                    () => (opts.getStorage?.() ?? opts.storage)?.load(saved.name),
-                  );
-                  ui.notify(
-                    registered.ok ? `Saved /${name}` : `Saved /${name}, but ${registered.message}`,
-                    registered.ok ? "info" : "error",
-                  );
-                } catch (error) {
-                  ui.notify(error instanceof Error ? error.message : String(error), "error");
-                }
-              }
+              if (id) actions.save(id);
+              else ui.notify("No saved run script to save", "warning");
               break;
             }
             default:

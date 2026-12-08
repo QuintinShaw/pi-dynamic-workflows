@@ -20,6 +20,7 @@
     "skills/",
     "src/",
     "assets/readme/",
+    "web/",
     "README.md"
   ],
   "scripts": {
