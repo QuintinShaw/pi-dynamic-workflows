@@ -14,9 +14,9 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describe, it, mock } from "node:test";
 import { type ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
@@ -433,16 +433,19 @@ describe("installWorkflowKeywordArming - tool availability", () => {
 });
 
 describe("workflow extension - control tool availability", () => {
-  function progressSession(install: (pi: ExtensionAPI) => void, cwd: string, sessionFile?: string) {
-    let session = sessionFile ? SessionManager.open(sessionFile) : SessionManager.create(cwd, join(cwd, "sessions"));
+  function createPersistedSessionFile(cwd: string): string {
+    const session = SessionManager.create(cwd, join(cwd, "sessions"));
     const file = session.getSessionFile();
     assert.ok(file);
-    if (!sessionFile) {
-      // Open a persisted native session so custom entries are written even
-      // before an assistant turn (a new Pi session normally defers that write).
-      writeFileSync(file, `${JSON.stringify(session.getHeader())}\n`);
-      session = SessionManager.open(file);
-    }
+    // A persisted header allows custom entries before the first assistant turn.
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(session.getHeader())}\n`);
+    return file;
+  }
+
+  function progressSession(install: (pi: ExtensionAPI) => void, cwd: string, sessionFile?: string) {
+    const file = sessionFile ?? createPersistedSessionFile(cwd);
+    const session = SessionManager.open(file);
     const handlers: Record<string, Array<(...args: any[]) => any>> = {};
     let writable = true;
     let lateWrites = 0;
@@ -534,10 +537,7 @@ describe("workflow extension - control tool availability", () => {
           await ready;
           assert.equal(outgoing.replay().get(running.runId)?.status, "running");
           // A valid same-project destination lets resume use its native header probe.
-          const destination = SessionManager.create(cwd, join(cwd, "sessions"));
-          const destinationFile = destination.getSessionFile();
-          assert.ok(destinationFile);
-          writeFileSync(destinationFile, `${JSON.stringify(destination.getHeader())}\n`);
+          const destinationFile = createPersistedSessionFile(cwd);
           outgoing.shutdown({ reason, targetSessionFile: destinationFile });
           assert.equal(outgoing.replay().has(running.runId), false, "retirement is durable before shutdown returns");
           assert.equal(manager.getRun(running.runId)?.status, "running", "handoff keeps the execution alive");

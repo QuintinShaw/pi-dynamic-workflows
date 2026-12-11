@@ -1,6 +1,6 @@
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import { BUILTIN_WORKFLOW_NAMES, resolveWorkflowInvocation } from "./builtin-workflows.js";
 import { MAX_AGENTS_PER_RUN } from "./config.js";
 import {
@@ -28,12 +28,23 @@ export const WORKFLOW_GATE_GUIDELINE =
  * What a codemode script receives when it calls the workflow tool (see the
  * outputSchema spread below): started/resumed runs deliver their result back
  * into the conversation later; only a synchronous (background: false) call
- * resolves with `result` present.
+ * can include `result` and the run's aggregate `tokenUsage`.
  */
 const workflowOutputSchema = Type.Object({
   runId: Type.String(),
   status: Type.Union([Type.Literal("started"), Type.Literal("resumed"), Type.Literal("completed")]),
   result: Type.Optional(Type.Unknown()),
+  tokenUsage: Type.Optional(
+    Type.Object({
+      input: Type.Number(),
+      output: Type.Number(),
+      cacheRead: Type.Optional(Type.Number()),
+      cacheWrite: Type.Optional(Type.Number()),
+      total: Type.Number(),
+      cost: Type.Number(),
+      estimated: Type.Optional(Type.Boolean({ description: "True when any figures come from a character heuristic." })),
+    }),
+  ),
 });
 
 /**
@@ -432,6 +443,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
         result.result !== undefined ? `\n\`\`\`json\n${JSON.stringify(result.result, null, 2)}\n\`\`\`` : "";
 
       const warningInfo = result.warnings?.length ? `\n\n${result.warnings.join("\n\n")}` : "";
+      const tokenUsage: Static<typeof workflowOutputSchema>["tokenUsage"] = result.tokenUsage;
 
       return withStructuredContent(
         {
@@ -457,6 +469,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
           runId: result.runId,
           status: "completed",
           ...(result.result === undefined ? {} : { result: result.result }),
+          ...(tokenUsage === undefined ? {} : { tokenUsage }),
         },
       );
     },
