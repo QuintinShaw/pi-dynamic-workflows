@@ -13,7 +13,8 @@ import {
   type WorkflowSnapshot,
 } from "./display.js";
 import { type EffortState, effortDirective } from "./effort-command.js";
-import type { PersistedRunState } from "./run-persistence.js";
+import { resumePreview } from "./resume-preview.js";
+import { type PersistedRunState, sanitizeResumeMode } from "./run-persistence.js";
 import { runSummary } from "./run-record-store.js";
 import { registerSavedWorkflow, savedWorkflowCommandAvailability } from "./saved-commands.js";
 import { buildForcedWorkflowPrompt, WORKFLOW_TOOL_NAME } from "./workflow-editor.js";
@@ -31,7 +32,7 @@ const STATUS_ICON: Record<string, string> = {
 };
 
 const USAGE =
-  "Usage: /workflows [list] | run <prompt> | status <id> | watch <id> | stop <id> | pause <id> | resume <id> | rm <id> | save <name> [runId]";
+  "Usage: /workflows [list] | run <prompt> | status <id> | watch <id> | stop <id> | pause <id> | resume <id> [prefix|replay-completed] | rm <id> | save <name> [runId]";
 
 const RUN_USAGE = "Usage: /workflows run <prompt> — force a dynamic workflow from the prompt";
 
@@ -242,7 +243,10 @@ export function registerWorkflowCommands(
           const live = manager.getSnapshot(id);
           if (live) {
             const status = manager.getRun(id)?.status ?? "running";
-            await print(renderWorkflowText(recomputeWorkflowSnapshot(live), status));
+            const preview = resumePreview(manager.getPersistence?.().load(id) ?? undefined);
+            await print(
+              [renderWorkflowText(recomputeWorkflowSnapshot(live), status), preview].filter(Boolean).join("\n"),
+            );
             return;
           }
           const run = manager.listRuns().find((r) => r.runId === id);
@@ -250,7 +254,7 @@ export function registerWorkflowCommands(
             ctx.ui.notify(`No workflow run "${id}"`, "error");
             return;
           }
-          await print(renderPersistedStatus(run));
+          await print([renderPersistedStatus(run), resumePreview(run)].filter(Boolean).join("\n"));
           return;
         }
         case "stop": {
@@ -268,7 +272,14 @@ export function registerWorkflowCommands(
         }
         case "resume": {
           if (!id) return ctx.ui.notify(USAGE, "warning");
-          const ok = await manager.resume(id);
+          const mode = sanitizeResumeMode(parts[2]);
+          if ((parts[2] && !mode) || parts.length > 3) {
+            return ctx.ui.notify("Usage: /workflows resume <id> [prefix|replay-completed]", "warning");
+          }
+          const options = mode ? { resumeMode: mode } : undefined;
+          const preview = resumePreview(manager.getPersistence?.().load(id) ?? undefined, options);
+          if (preview) ctx.ui.notify(preview, "info");
+          const ok = await manager.resume(id, options);
           ctx.ui.notify(ok ? `Resumed ${id}` : `Resume not available for ${id} yet`, ok ? "info" : "warning");
           return;
         }

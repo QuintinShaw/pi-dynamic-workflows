@@ -230,6 +230,42 @@ for (const status of ["completed", "failed", "aborted", "paused"] as const) {
   });
 }
 
+test("/workflows previews repeat calls and only opts into sibling reuse on request", async () => {
+  const run = {
+    runId: "r",
+    workflowName: "demo",
+    status: "paused",
+    logs: [],
+    phases: [],
+    agents: ["a", "b"].map((label, index) => ({
+      id: index + 1,
+      label,
+      prompt: label,
+      status: index ? "done" : "skipped",
+      callId: `r:${index}`,
+      dispatchGroup: "r:0",
+    })),
+    journal: [{ index: 1, runId: "r" }],
+  };
+  const modes: unknown[] = [];
+  const h = harness({
+    listRuns: () => [run],
+    getPersistence: () => ({ load: () => run }),
+    resume: async (_id: string, opts: unknown) => {
+      assert.match(h.notified.at(-1)?.message ?? "", /Resume estimate/);
+      modes.push(opts);
+      return true;
+    },
+  });
+  await h.run("status r");
+  assert.match(h.printed[0], /repeat: b.*replay-completed/s);
+  await h.run("resume r");
+  await h.run("resume r replay-completed");
+  await h.run("resume r typo");
+  assert.deepEqual(modes, [undefined, { resumeMode: "replay-completed" }]);
+  assert.match(h.notified[2].message, /reuse 1, execute 1/);
+});
+
 test("/workflows status without id warns", async () => {
   const h = harness();
   await h.run("status");

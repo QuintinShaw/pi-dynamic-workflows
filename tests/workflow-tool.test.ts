@@ -440,13 +440,18 @@ return xs`;
     // The tool resume OMITS resumeMode: the run's persisted replay-completed
     // policy is what will actually execute, and the confirmation must say so.
     const tool = createWorkflowTool({ cwd, manager });
+    let preview = "";
     const result = await tool.execute(
       "t-resume",
       { script: fanoutScript, resumeFromRunId: runId },
       undefined,
-      undefined,
+      (update) => {
+        assert.equal(attempts.get("p0"), 2);
+        preview = update.content[0].text;
+      },
       undefined,
     );
+    assert.match(preview, /replay-completed.*reuse 2, execute 1/);
     assert.deepEqual(
       (result as { structuredContent?: unknown }).structuredContent,
       { runId, status: "resumed" },

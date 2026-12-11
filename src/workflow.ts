@@ -52,7 +52,12 @@ import { createWorktree, removeWorktree, type Worktree } from "./worktree.js";
  * genuinely concurrent fan-out siblings — the distinction replay-completed
  * gap-shadowing relies on.
  */
-const fanoutScope = new AsyncLocalStorage<{ cancelled: boolean; dispatchOpen: boolean; frame: string }>();
+const fanoutScope = new AsyncLocalStorage<{
+  cancelled: boolean;
+  dispatchOpen: boolean;
+  frame: string;
+  firstAgent?: string;
+}>();
 const workflowNestingScope = new AsyncLocalStorage<number>();
 
 export interface WorkflowMetaPhase {
@@ -74,6 +79,8 @@ export type WorkflowResumeMode = "prefix" | "replay-completed";
 
 /** One cached agent/checkpoint result, keyed by its deterministic workflow call identity. */
 export interface JournalEntry {
+  /** Set by the manager for persisted agent results; never part of the replay key. */
+  agentId?: number;
   index: number;
   /**
    * The runId of the frame (top-level run, or a nested workflow()'s own run)
@@ -404,6 +411,11 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
     model?: string;
     /** True when this event is a journal replay, not a new child launch. */
     replayed?: boolean;
+    replayedAgentId?: number;
+    dispatchGroup?: string;
+    /** Replay eligibility at dispatch, for preview only. */
+    callHash?: string;
+    replayBarrier?: boolean;
   }) => void;
   /** Called immediately after a child SessionManager is created. */
   onAgentSession?: (event: { callId: string; sessionId: string; sessionFile?: string }) => void;
@@ -1170,6 +1182,10 @@ export async function runWorkflow<T = unknown>(
     // run AND per nested run, see `${runId}-nested${++shared.nestedCallSeq}`
     // below) with callIndex makes the key unique across the whole store.
     const deltaKey = `${runId}:${callIndex}`;
+    // Record the same synchronous dispatch window used for replay decisions.
+    // The preview never drives cache eligibility.
+    if (replayGen) replayGen.firstAgent ??= deltaKey;
+    const dispatchGroup = replayGen?.firstAgent;
 
     // Reserve the agent slot synchronously (no await between this and the
     // capacity check) so a parallel() fan-out can't all observe the same
@@ -1196,6 +1212,8 @@ export async function runWorkflow<T = unknown>(
     // callIndex-0 can never accidentally replay the parent's callIndex-0
     // entry, or vice versa (see JournalEntry.runId).
     if (agentOptions.thread) shared.resumeBarrierReached = true;
+    // Capture before limiter admission: a later parallel thread may set the barrier.
+    const replayBarrier = shared.resumeBarrierReached;
     const cached = agentOptions.thread ? undefined : options.resumeJournal?.get(deltaKey);
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
@@ -1214,6 +1232,10 @@ export async function runWorkflow<T = unknown>(
         prompt,
         model: replayModel,
         replayed: true,
+        replayedAgentId: cached.agentId,
+        dispatchGroup,
+        callHash,
+        replayBarrier,
       });
       options.onAgentEnd?.({
         id: deltaKey,
@@ -1314,7 +1336,16 @@ export async function runWorkflow<T = unknown>(
         if (shared.agentCallbacksClosed) {
           throw new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, { recoverable: true });
         }
-        options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, prompt, model: displayModel });
+        options.onAgentStart?.({
+          id: deltaKey,
+          label,
+          phase: assignedPhase,
+          prompt,
+          model: displayModel,
+          dispatchGroup,
+          callHash,
+          replayBarrier,
+        });
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           const attemptUsage = usageTracker.startAttempt();
           const finalizeAttemptUsage = () => attemptUsage.commitTerminalUsage();
@@ -1498,7 +1529,9 @@ export async function runWorkflow<T = unknown>(
             // result this attempt's writes should be attributed to.
             store.discardDelta(deltaKey);
 
-            if (workflowError.recoverable && attempt < maxAttempts) {
+            // A cancelled child can yield null to its caller, but must not be restarted.
+            const cancelled = workflowError.code === WorkflowErrorCode.AGENT_ABORTED;
+            if (workflowError.recoverable && !cancelled && attempt < maxAttempts) {
               log(
                 `agent "${label}" attempt ${attempt}/${maxAttempts} failed: ${workflowError.code} ${workflowError.message}; retrying`,
               );
@@ -1550,6 +1583,10 @@ export async function runWorkflow<T = unknown>(
             });
 
             if (workflowError.recoverable) {
+              if (cancelled) {
+                log(`agent "${label}" cancelled: ${workflowError.code} ${workflowError.message}`);
+                return null;
+              }
               log(
                 `agent "${label}" exhausted ${maxAttempts} attempt${maxAttempts === 1 ? "" : "s"}: ${workflowError.code} ${workflowError.message}`,
               );

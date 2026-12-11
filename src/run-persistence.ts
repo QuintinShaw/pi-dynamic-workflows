@@ -32,6 +32,13 @@ export interface PersistedAgentState {
   id: number;
   /** Runtime call identity (`${runId}:${callIndex}`), used to rehydrate journaled results. */
   callId?: string;
+  /** First agent call in the synchronous fan-out window, for resume estimates. */
+  dispatchGroup?: string;
+  /** Replay eligibility at dispatch, for preview only. */
+  callHash?: string;
+  /** Includes replays, which update an older execution row in place. */
+  dispatchOrder?: number;
+  replayBarrier?: boolean;
   label: string;
   phase?: string;
   prompt: string;
@@ -59,6 +66,8 @@ export interface PersistedAgentState {
 
 /** Serialized journal entry; runId is absent on legacy numeric-only journals. */
 export interface PersistedJournalEntry {
+  /** Execution row owning this result. A positional callId may run more than once. */
+  agentId?: number;
   index: number;
   runId?: string;
   hash: string;
@@ -66,6 +75,28 @@ export interface PersistedJournalEntry {
   storeDelta?: Record<string, unknown>;
   /** The model the call ran on; absent on journals written before this field existed. */
   model?: string;
+}
+
+/** Reconstruct report ownership before a new execution can replace a journal cell. */
+export function journalReports(run: Pick<PersistedRunState, "agents" | "journal" | "runId">) {
+  const latest = new Map<string, PersistedAgentState>();
+  const completed = new Map<number, PersistedAgentState>();
+  for (const [index, agent] of run.agents.entries()) {
+    if (agent?.status !== "done") continue;
+    const call = agent.callId ?? `${run.runId}:${index}`;
+    latest.set(call, agent);
+    completed.set(agent.id, agent);
+  }
+  const reports = new Map<PersistedAgentState, PersistedJournalEntry>();
+  for (const entry of Array.isArray(run.journal) ? run.journal : []) {
+    if (!entry || typeof entry.index !== "number") continue;
+    const call = `${entry.runId ?? run.runId}:${entry.index}`;
+    const owner = entry.agentId === undefined ? latest.get(call) : completed.get(entry.agentId);
+    if (owner && (owner.callId === undefined ? latest.get(call) === owner : owner.callId === call)) {
+      reports.set(owner, entry);
+    }
+  }
+  return reports;
 }
 
 /**
