@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { TSchema } from "typebox";
+import { Check } from "typebox/value";
 import type { AgentUsage } from "../src/agent.js";
 import { BUILTIN_WORKFLOW_NAMES } from "../src/builtin-workflows.js";
 import { WorkflowError, WorkflowErrorCode } from "../src/errors.js";
@@ -513,10 +515,21 @@ test(
     const manager = new WorkflowManager({ cwd, agent: toolFakeAgent() });
     manager.on("error", () => {});
     const tool = createWorkflowTool({ cwd, manager });
-    assert.ok(
-      (tool as { outputSchema?: unknown }).outputSchema,
-      "the declaration carries an outputSchema so codemode resolves structured data instead of prose",
+    const outputSchema = (tool as { outputSchema?: TSchema }).outputSchema;
+    assert.ok(outputSchema, "codemode uses outputSchema to resolve structured data");
+    const completed = { runId: "run", status: "completed" };
+    const tokenUsage = { input: 120, output: 30, total: 150, cost: 0.012 };
+    assert.equal(Check(outputSchema, completed), true);
+    assert.equal(Check(outputSchema, { ...completed, tokenUsage }), true);
+    assert.equal(
+      Check(outputSchema, {
+        ...completed,
+        tokenUsage: { ...tokenUsage, cacheRead: 40, cacheWrite: 5, estimated: true },
+      }),
+      true,
     );
+    assert.equal(Check(outputSchema, { ...completed, tokenUsage: { input: 120, output: 30, cost: 0.012 } }), false);
+    assert.equal(Check(outputSchema, { ...completed, tokenUsage: { ...tokenUsage, estimated: "true" } }), false);
 
     const started = await tool.execute("sc1", { script: resumeToolScript }, undefined, undefined, undefined);
     const startedRunId = (started.details as { runId?: string }).runId;
@@ -531,10 +544,96 @@ return await agent('one')`;
     const done = await tool.execute("sc2", { script: syncScript, background: false }, undefined, undefined, undefined);
     const doneRunId = (done.details as { runId?: string }).runId;
     assert.ok(doneRunId);
+    const structured = (
+      done as {
+        structuredContent?: {
+          runId?: string;
+          status?: string;
+          result?: unknown;
+          tokenUsage?: { estimated?: boolean };
+        };
+      }
+    ).structuredContent;
+    assert.equal(structured?.runId, doneRunId, "a synchronous call resolves with its run id");
+    assert.equal(structured?.status, "completed");
+    assert.equal(structured?.result, "ok", "a synchronous call resolves with the workflow's return value");
+    assert.equal(
+      structured?.tokenUsage?.estimated,
+      true,
+      "this fake agent reports no provider usage, so the run figures stay marked as estimates (#209)",
+    );
+  }),
+);
+
+test(
+  "workflow tool: synchronous structuredContent carries the run's token usage",
+  withToolTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(_prompt: string, options?: { onUsage?: (u: AgentUsage) => void }) {
+          options?.onUsage?.({
+            input: 120,
+            output: 30,
+            cacheRead: 40,
+            cacheWrite: 5,
+            total: 195,
+            cost: 0.012,
+          });
+          return "ok";
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const tool = createWorkflowTool({ cwd, manager });
+    const script = `export const meta = { name: 'usage_sc', description: 'usage' }
+return await agent('one')`;
+    const done = await tool.execute("sc-usage", { script, background: false }, undefined, undefined, undefined);
+
     assert.deepEqual(
       (done as { structuredContent?: unknown }).structuredContent,
-      { runId: doneRunId, status: "completed", result: "ok" },
-      "a synchronous call resolves with the workflow's return value",
+      {
+        runId: (done.details as { runId?: string }).runId,
+        status: "completed",
+        result: "ok",
+        tokenUsage: { input: 120, output: 30, cacheRead: 40, cacheWrite: 5, total: 195, cost: 0.012 },
+      },
+      "script-chaining hosts get the same measured usage the text result reports",
+    );
+  }),
+);
+
+test(
+  "workflow tool: structuredContent marks heuristic usage as estimated",
+  withToolTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(_prompt: string, options?: { onUsage?: (u: AgentUsage) => void }) {
+          options?.onUsage?.({
+            input: 0,
+            output: 40,
+            cacheRead: 0,
+            cacheWrite: 0,
+            total: 40,
+            cost: 0,
+            estimated: true,
+          });
+          return "ok";
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const tool = createWorkflowTool({ cwd, manager });
+    const script = `export const meta = { name: 'usage_est', description: 'estimated' }
+return await agent('one')`;
+    const done = await tool.execute("sc-est", { script, background: false }, undefined, undefined, undefined);
+
+    const structured = (done as { structuredContent?: { tokenUsage?: { estimated?: boolean } } }).structuredContent;
+    assert.equal(
+      structured?.tokenUsage?.estimated,
+      true,
+      "an estimate must never be presented to a structured consumer as metered fact (#209)",
     );
   }),
 );
