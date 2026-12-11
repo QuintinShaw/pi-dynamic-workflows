@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AssistantMessage, Model, TextContent } from "@earendil-works/pi-ai";
 import * as localSdk from "@earendil-works/pi-coding-agent";
@@ -1088,13 +1088,10 @@ export class WorkflowAgent {
    * standard sessions dir, keyed by the runner's project cwd — never a
    * per-call worktree cwd) when persistAgentSessions is on; in-memory otherwise.
    *
-   * SessionManager.create() only creates the session directory — the SDK writes
-   * the session file lazily (synchronous fs calls, uncaught) on the first
-   * assistant message, deep inside session.prompt(). A failure there would
-   * otherwise throw mid-run and abort this subagent. Probe writability up front
-   * so any create/write failure (permissions, disk full) degrades this single
-   * agent to an in-memory session instead — the run continues, just without a
-   * persisted transcript.
+   * The SDK writes the session file on the first assistant message, and newer
+   * versions also defer creating its directory until that write. Create the
+   * directory and probe writability up front so filesystem errors fall back
+   * to an in-memory session before prompting the agent.
    */
   private createSessionManager(thread?: string, cwd?: string): SessionManager {
     if (thread) {
@@ -1131,8 +1128,9 @@ export class WorkflowAgent {
         if (this.parentSessionFile) {
           manager.newSession({ parentSession: this.parentSessionFile });
         }
-        this.assertSessionDirWritable(manager.getSessionDir());
-        warnPersistSecretsOnce(manager.getSessionDir());
+        const sessionDir = manager.getSessionDir();
+        this.assertSessionDirWritable(sessionDir);
+        warnPersistSecretsOnce(sessionDir);
       } catch (error) {
         console.warn(
           `[workflow] persistAgentSessions: could not persist this agent's session (${
@@ -1145,8 +1143,9 @@ export class WorkflowAgent {
     return manager;
   }
 
-  /** Best-effort write probe: throws if the session directory isn't actually writable. */
+  /** Ensure the session directory exists and can be written to. */
   private assertSessionDirWritable(dir: string): void {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     const probePath = join(dir, `.write-probe-${randomUUID()}`);
     writeFileSync(probePath, "");
     unlinkSync(probePath);
