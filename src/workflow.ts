@@ -627,7 +627,7 @@ interface RuntimeState {
 
 type AnyNode = Node & { [key: string]: any; start: number; end: number };
 
-// Parse-time author hint (fast feedback). The real enforcement is DETERMINISM_PRELUDE.
+// Parse-time author hint (fast feedback). The real enforcement is DETERMINISM_GLOBALS.
 const DETERMINISM_BLOCKLIST = /\bDate\s*\.\s*now\b|\bMath\s*\.\s*random\b|\bnew\s+Date\s*\(\s*\)/;
 
 /**
@@ -643,24 +643,28 @@ const DETERMINISM_BLOCKLIST = /\bDate\s*\.\s*now\b|\bMath\s*\.\s*random\b|\bnew\
  * script could bypass this. The guard is best-effort against ACCIDENTAL
  * nondeterminism from trusted (user / guided-LLM) scripts, not a security wall.
  */
-const DETERMINISM_PRELUDE = [
-  '"use strict";',
-  'Math.random = () => { throw new Error("Math.random() is unavailable in a workflow (it breaks resume); pass randomness via args or vary by index"); };',
-  "{",
-  "  const RealDate = Date;",
-  '  const fail = (w) => { throw new Error(w + " is unavailable in a workflow (it breaks resume); pass a timestamp via args"); };',
-  "  const SafeDate = function (...a) {",
-  '    if (!new.target) fail("Date()");',
-  '    if (a.length === 0) fail("new Date()");',
-  "    return Reflect.construct(RealDate, a, SafeDate);",
-  "  };",
-  "  SafeDate.UTC = RealDate.UTC;",
-  "  SafeDate.parse = RealDate.parse;",
-  '  SafeDate.now = () => fail("Date.now()");',
-  "  SafeDate.prototype = RealDate.prototype;",
-  "  globalThis.Date = SafeDate;",
-  "}",
-].join("\n");
+const DETERMINISM_GLOBALS = new vm.Script(`
+  (() => {
+    "use strict";
+    const descriptors = Object.getOwnPropertyDescriptors(Math);
+    descriptors.random.value = () => {
+      throw new Error("Math.random() is unavailable in a workflow (it breaks resume); pass randomness via args or vary by index");
+    };
+    const safeMath = Object.create(Object.getPrototypeOf(Math), descriptors);
+    const RealDate = Date;
+    const fail = (w) => { throw new Error(w + " is unavailable in a workflow (it breaks resume); pass a timestamp via args"); };
+    const SafeDate = function (...a) {
+      if (!new.target) fail("Date()");
+      if (a.length === 0) fail("new Date()");
+      return Reflect.construct(RealDate, a, SafeDate);
+    };
+    SafeDate.UTC = RealDate.UTC;
+    SafeDate.parse = RealDate.parse;
+    SafeDate.now = () => fail("Date.now()");
+    SafeDate.prototype = RealDate.prototype;
+    return { Math: safeMath, Date: SafeDate };
+  })()
+`);
 
 export async function runWorkflow<T = unknown>(
   script: string,
@@ -2186,21 +2190,17 @@ export async function runWorkflow<T = unknown>(
   const { globals: projectGlobals, diagnostics: bindingDiagnostics } =
     WORKFLOW_CAPABILITY_CONTRACT.assembleRuntimeBindings(runtimeImplementations);
   for (const diagnostic of bindingDiagnostics) logger.warn(diagnostic.message);
-  const context = vm.createContext({
-    ...projectGlobals,
-    // Object/Array/JSON/Math/Date/Promise/Set/Map/etc. come from the vm realm
-    // itself — we deliberately do NOT inject host built-ins, whose .constructor
-    // would be the host Function (a determinism-guard bypass). Math/Date are
-    // neutered in-realm by DETERMINISM_PRELUDE below.
-  });
-
-  const wrapped = `${DETERMINISM_PRELUDE}\n(async () => {\n${body}\n})()`;
+  const context = vm.createContext({ ...projectGlobals });
+  const wrapped = `"use strict";\n(async () => {\n${body}\n})()`;
   let runSucceeded = false;
   // The returned object is captured so the finally can refresh its tokenUsage
   // AFTER the drain — agents settling during the drain commit usage last, and
   // the result payload must reflect the true final total (audit2 #5).
   let successResult: WorkflowRunResult<T> | undefined;
   try {
+    // Build the guards in this realm, then bind them via its context object.
+    // Pi-Bolt freezes the realm's intrinsic Math and Date globals.
+    Object.assign(context, DETERMINISM_GLOBALS.runInContext(context));
     const result = await new vm.Script(wrapped, { filename: `${meta.name || "workflow"}.js` }).runInContext(context);
     // Even a script-level catch must not convert an accepted durable pause to
     // completion. External cancellation retains priority over suspension.
