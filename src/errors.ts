@@ -47,6 +47,8 @@ export enum WorkflowErrorCode {
   SCRIPT_VALIDATION_ERROR = "SCRIPT_VALIDATION_ERROR",
   /** A schema agent never produced valid structured_output (after repair + extraction). */
   SCHEMA_NONCOMPLIANCE = "SCHEMA_NONCOMPLIANCE",
+  /** The child session was cancelled independently of workflow lifecycle controls. */
+  AGENT_ABORTED = "AGENT_ABORTED",
   /** A non-schema agent completed without any assistant text output. */
   AGENT_EMPTY_OUTPUT = "AGENT_EMPTY_OUTPUT",
   /**

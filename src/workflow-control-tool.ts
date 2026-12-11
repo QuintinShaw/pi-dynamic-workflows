@@ -1,6 +1,7 @@
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { aggregateAgentUsage, tokenFigures, type WorkflowAgentSnapshot, type WorkflowSnapshot } from "./display.js";
+import { resumePreview } from "./resume-preview.js";
 import type { PersistedRunState, RunStatus } from "./run-persistence.js";
 import { runSummary } from "./run-record-store.js";
 import type { WorkflowManager, WorkflowResumeOptions } from "./workflow-manager.js";
@@ -101,7 +102,7 @@ export function createWorkflowControlTool(
     ],
     parameters: workflowControlSchema,
     prepareArguments: normalizeInput,
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, onUpdate) {
       const manager = getManager();
       if (params.action === "list") {
         const runs = manager.listRuns();
@@ -126,7 +127,8 @@ export function createWorkflowControlTool(
         switch (params.action) {
           case "status": {
             const summary = summarizeRun(run, manager.getSnapshot(run.runId));
-            return result(`action=status result=ok ${formatRun(summary)}`, {
+            const preview = resumePreview(run);
+            return result([`action=status result=ok ${formatRun(summary)}`, preview].filter(Boolean).join("\n"), {
               action: "status",
               result: "ok",
               run: summary,
@@ -140,9 +142,13 @@ export function createWorkflowControlTool(
             if (params.checkpointId !== undefined) resumeOptions.checkpointId = params.checkpointId;
             if (params.resumeMode !== undefined) resumeOptions.resumeMode = params.resumeMode;
             const hasResumeOptions = params.checkpointId !== undefined || params.resumeMode !== undefined;
+            const preview = resumePreview(run, resumeOptions);
+            if (preview) onUpdate?.(result(preview, { runId: run.runId }));
             if (!(await manager.resume(run.runId, hasResumeOptions ? resumeOptions : undefined)))
               return invalidTransition("resume", run);
-            return actionSuccess("resume", "resumed", currentSummary(manager, run));
+            const response = actionSuccess("resume", "resumed", currentSummary(manager, run));
+            if (preview) response.content[0].text += `\n${preview}`;
+            return response;
           }
           case "stop":
             if (!manager.stop(run.runId)) return invalidTransition("stop", run);

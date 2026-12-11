@@ -11,6 +11,13 @@ export interface WorkflowAgentSnapshot {
   id: number;
   /** Runtime call identity (`${runId}:${callIndex}`), used to rehydrate journaled results. */
   callId?: string;
+  /** First agent call in the synchronous fan-out window, for resume estimates. */
+  dispatchGroup?: string;
+  /** Replay eligibility at dispatch, for preview only. */
+  callHash?: string;
+  /** Includes replays, which update an older execution row in place. */
+  dispatchOrder?: number;
+  replayBarrier?: boolean;
   label: string;
   phase?: string;
   prompt: string;

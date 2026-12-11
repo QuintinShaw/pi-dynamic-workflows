@@ -15,6 +15,7 @@ import {
   type WorkflowSnapshot,
 } from "./display.js";
 import { WorkflowError, WorkflowErrorCode } from "./errors.js";
+import { resumePreview } from "./resume-preview.js";
 import { parseWorkflowScript, type WorkflowResumeMode, type WorkflowRunResult } from "./workflow.js";
 import { WorkflowManager } from "./workflow-manager.js";
 import { createWorkflowStorage, type WorkflowStorage } from "./workflow-saved.js";
@@ -287,14 +288,17 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
       }
       if (params.resumeFromRunId) {
         const runId = params.resumeFromRunId;
-        const resumed = await manager.resume(runId, {
+        const resumeOptions = {
           script,
           args: params.args,
           // Explicit raise only — resume keeps the start-time cap unless the
           // caller passes a higher maxAgents (see WorkflowManager.resume, #146).
           maxAgents: params.maxAgents,
           resumeMode: params.resumeMode,
-        });
+        };
+        const estimate = resumePreview(manager.getPersistence?.().load(runId) ?? undefined, resumeOptions);
+        if (estimate) onUpdate?.({ content: [{ type: "text", text: estimate }], details: { runId } });
+        const resumed = await manager.resume(runId, resumeOptions);
         if (!resumed) {
           throw new Error(resumeFailureText(manager, runId, params.maxAgents));
         }
@@ -307,7 +311,12 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
                 // resumeMode falls back to the run's persisted mode (see
                 // WorkflowManager.resume), so params.resumeMode alone can
                 // misdescribe what the resumed run will actually do.
-                text: resumedText(parsed.meta.name, runId, manager.getRun(runId)?.resumeMode ?? params.resumeMode),
+                text: [
+                  resumedText(parsed.meta.name, runId, manager.getRun(runId)?.resumeMode ?? params.resumeMode),
+                  estimate,
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
               },
             ],
             details: { runId, background: true, resumedFrom: runId },
@@ -543,7 +552,7 @@ export function backgroundStartedText(name: string, runId: string): string {
  */
 export function reviseHint(runId: string | undefined): string {
   if (!runId) return "";
-  return `To revise without re-running everything: re-call workflow with resumeFromRunId="${runId}" and an edited script — unchanged agent() calls replay from cache, only edited/new ones re-run. For a run paused inside a fan-out, add resumeMode="replay-completed" to also replay completed fan-out siblings across the never-completed gap.`;
+  return `To revise without re-running everything: re-call workflow with resumeFromRunId="${runId}" and an edited script — the unchanged completed prefix replays from cache. The first changed or unfinished call and its suffix run again by default. For a run paused inside a fan-out, add resumeMode="replay-completed" to also replay completed fan-out siblings across the never-completed gap.`;
 }
 
 /**

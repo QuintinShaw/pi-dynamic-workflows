@@ -21,6 +21,7 @@ import {
   createRunPersistence,
   generateRunId,
   INTERRUPTED_AGENT_CAUSE,
+  journalReports,
   type PendingDeliveryMarker,
   type PersistedAgentState,
   type PersistedRunState,
@@ -980,6 +981,11 @@ export class WorkflowManager extends EventEmitter {
     // Let a host abort (e.g. Esc during a blocking tool call) cancel this run.
     // Own this listener for exactly this executeRun() invocation: a reused host
     // signal must not retain a settled manager/run closure or abort it later.
+    const replayedRows = new Set<number>();
+    let dispatchOrder = managed.snapshot.agents.reduce(
+      (max, row) => (Number.isSafeInteger(row.dispatchOrder) ? Math.max(max, row.dispatchOrder ?? 0) : max),
+      0,
+    );
     let externalAbortListener: (() => void) | undefined;
     try {
       if (externalSignal) {
@@ -1065,8 +1071,11 @@ export class WorkflowManager extends EventEmitter {
           // under concurrency) — throttled (trailing edge). Every
           // lifecycle-critical persist below (status transitions, run end,
           // pause/resume/stop) still calls persistRun() directly and flushes this.
-          managed.journal = managed.journal.filter((e) => !(e.index === entry.index && e.runId === entry.runId));
-          managed.journal.push(entry);
+          managed.journal = managed.journal.filter(
+            (e) => !(e.index === entry.index && (e.runId ?? managed.runId) === (entry.runId ?? managed.runId)),
+          );
+          const owner = managed.agentsById.get(`${entry.runId ?? managed.runId}:${entry.index}`);
+          managed.journal.push(owner ? { ...entry, agentId: owner.id } : entry);
           this.schedulePersist(managed);
         },
         onLog: (message) => {
@@ -1086,15 +1095,17 @@ export class WorkflowManager extends EventEmitter {
           // A replayed journaled call whose entry was seeded from the persisted
           // snapshot (see resume(), #206) updates THAT entry in place — pushing
           // a fresh one would duplicate every pre-pause agent in the record.
-          // Match the LAST seeded row with this callId: callIds are positional
-          // (`${runId}:${callIndex}`) and reused (ghost + live retry, edited
-          // scripts shifting indices), and the latest row is the most recent
-          // execution of that call.
+          // Prefer the journal owner. Legacy entries have only the positional
+          // callId, so fall back to the last matching seeded execution.
           let seeded: WorkflowAgentSnapshot | undefined;
           if (event.replayed) {
             for (let i = managed.snapshot.agents.length - 1; i >= 0; i--) {
               const candidate = managed.snapshot.agents[i];
-              if (candidate.callId === event.id) {
+              if (
+                candidate.callId === event.id &&
+                candidate.status !== "error" &&
+                (event.replayedAgentId === undefined || candidate.id === event.replayedAgentId)
+              ) {
                 seeded = candidate;
                 break;
               }
@@ -1129,6 +1140,10 @@ export class WorkflowManager extends EventEmitter {
             };
             managed.snapshot.agents.push(agentSnapshot);
           }
+          agentSnapshot.dispatchGroup = event.dispatchGroup;
+          agentSnapshot.callHash = event.callHash;
+          agentSnapshot.dispatchOrder = ++dispatchOrder;
+          agentSnapshot.replayBarrier = event.replayBarrier;
           const id = agentSnapshot.id;
           // Index by the call's unique id (never label — see agentsById's doc
           // comment) so onAgentEnd/onAgentHistory/onAgentUsage can resolve back
@@ -1137,13 +1152,20 @@ export class WorkflowManager extends EventEmitter {
           managed.agentsById.set(event.id, agentSnapshot);
           // Journal replay does not launch a child. Preserve the original
           // launch/completion timestamps; live calls capture a fresh launch.
-          const priorTimestamp = event.replayed ? managed.agentTimestampsByCallId.get(event.id) : undefined;
+          const priorTimestamp = seeded
+            ? managed.agentTimestamps.get(seeded.id)
+            : event.replayed
+              ? managed.agentTimestampsByCallId.get(event.id)
+              : undefined;
           const timestamp = priorTimestamp ?? { startedAt: new Date().toISOString() };
           managed.agentTimestamps.set(id, { ...timestamp });
           // A replayed event is ALWAYS a replay (journal hit) — arm it even
           // when the call left no persisted timestamp, so onAgentEnd never
           // treats it as live and erases seeded endedAt/tokens.
-          if (event.replayed) managed.replayedAgentCalls.add(event.id);
+          if (event.replayed) {
+            managed.replayedAgentCalls.add(event.id);
+            replayedRows.add(id);
+          }
           managed.agentTimestampsByCallId.set(event.id, { ...timestamp });
           this.emitLive(managed, "agentStart", { runId: managed.runId, ...event });
           progress();
@@ -1265,13 +1287,10 @@ export class WorkflowManager extends EventEmitter {
       // Scope to THIS execution: rows seeded from the persisted record at
       // resume are history (#206) — a stale done row must not suppress the
       // all-empty warning when every live/replayed call returned null.
-      const fleet = emptyFleetSummary(
-        managed.snapshot.agents.filter(
-          (agent) =>
-            agent.id > (managed.seededAgentCount ?? 0) ||
-            (agent.callId !== undefined && managed.replayedAgentCalls.has(agent.callId)),
-        ),
+      const currentAgents = managed.snapshot.agents.filter(
+        (agent) => agent.id > (managed.seededAgentCount ?? 0) || replayedRows.has(agent.id),
       );
+      const fleet = emptyFleetSummary(currentAgents);
       if (fleet.allEmpty) {
         const labels = fleet.emptyLabels.join(", ");
         const overflow =
@@ -1279,8 +1298,12 @@ export class WorkflowManager extends EventEmitter {
         const warning = [
           `⚠  Workflow produced no usable results: all ${fleet.emptyCount} agent(s) returned nothing (${labels}${overflow}).`,
           ...fleet.emptyErrors.map((line) => `   - ${line}`),
-          `   agent() resolves recoverable failures (e.g. an empty model response) to null once retries are exhausted, so the run reports "completed" even though nothing was produced.`,
-          `   Common fixes: set agentRetries: 1-2 for models that occasionally return empty, check the model's max output tokens, and read the per-agent errors above.`,
+          ...(currentAgents.some((a) => a.errorCode === WorkflowErrorCode.AGENT_ABORTED)
+            ? ["   Cancelled child sessions return null without retrying. Check the cancellation reason above."]
+            : [
+                `   agent() resolves recoverable failures (e.g. an empty model response) to null once retries are exhausted, so the run reports "completed" even though nothing was produced.`,
+                `   Common fixes: set agentRetries: 1-2 for models that occasionally return empty, check the model's max output tokens, and read the per-agent errors above.`,
+              ]),
         ].join("\n");
         result.warnings = [...(result.warnings ?? []), warning];
         managed.snapshot.logs.push(warning);
@@ -1684,6 +1707,7 @@ export class WorkflowManager extends EventEmitter {
       // agent details. Persist exactly one full copy of each agent result instead
       // of writing it to both agents[].result and journal[].result.
       const keepsResumeJournal = managed.status !== "completed" && managed.status !== "aborted";
+      const journalOwners = new Set(managed.journal.map((entry) => entry.agentId));
       const persistError = terminal && managed.status !== "completed" ? managed.error : undefined;
       this.persistence.save({
         runId: managed.runId,
@@ -1750,9 +1774,9 @@ export class WorkflowManager extends EventEmitter {
           const ts = managed.agentTimestamps.get(a.id);
           return {
             ...summary,
-            // Live runs keep the rich value in memory. Cold resumable runs use
-            // the journal and retain resultPreview until replay reconstructs it.
-            ...(keepsResumeJournal || result === undefined ? {} : { result }),
+            // Only the owning execution can rely on the journal. Older attempts
+            // and non-journaled calls need their own full result even while paused.
+            ...(result === undefined || (keepsResumeJournal && journalOwners.has(a.id)) ? {} : { result }),
             startedAt: ts?.startedAt,
             endedAt: ts?.endedAt,
           };
@@ -2017,6 +2041,10 @@ export class WorkflowManager extends EventEmitter {
     const persistedJournal = (Array.isArray(persisted.journal) ? persisted.journal : []).filter(
       (entry) => entry && typeof entry === "object" && typeof entry.index === "number",
     );
+    const reports = journalReports({ runId, agents: persistedAgents, journal: persistedJournal });
+    // Reassign journal ownership after filtering/renumbering. Legacy entries
+    // belong to the last successful execution, never a later failed retry.
+    const seededOwners = new Map<JournalEntry, number>();
     const seededAgentTimestamps = new Map<number, { startedAt: string; endedAt?: string }>();
     // Settle ghosts at wall-clock, but never BEFORE the record's last write:
     // a backwards clock jump must not produce endedAt < updatedAt.
@@ -2044,12 +2072,15 @@ export class WorkflowManager extends EventEmitter {
         continue;
       }
       const id = seededAgents.length + 1;
+      const report = reports.get(agent);
+      if (report) seededOwners.set(report, id);
       const { startedAt: rawStartedAt, endedAt: rawEndedAt, callId: rawCallId, ...snapshotFields } = agent;
       // Per-field type hygiene (corrupt records): non-string timestamps/callIds
       // are dropped from the seeded row rather than re-persisted as garbage.
       const startedAt = typeof rawStartedAt === "string" ? rawStartedAt : undefined;
       const endedAt = typeof rawEndedAt === "string" ? rawEndedAt : undefined;
-      const callId = typeof rawCallId === "string" ? rawCallId : undefined;
+      const callId =
+        typeof rawCallId === "string" ? rawCallId : report ? `${report.runId ?? runId}:${report.index}` : undefined;
       const ghost = agentHasNonTerminalStatus(agent.status);
       const rowTimestamps = startedAt
         ? { startedAt, endedAt: endedAt ?? (ghost ? settledAt : undefined) }
@@ -2086,9 +2117,15 @@ export class WorkflowManager extends EventEmitter {
               errorCode: INTERRUPTED_AGENT_CAUSE.errorCode,
               recoverable: false,
             }
-          : { ...snapshotFields, id, callId },
+          : {
+              ...snapshotFields,
+              id,
+              callId,
+              result: agent.result === undefined ? report?.result : agent.result,
+            },
       );
     }
+    for (const entry of persistedJournal) entry.agentId = seededOwners.get(entry);
     const managed: ManagedRun = {
       runId,
       status: "running",

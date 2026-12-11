@@ -152,6 +152,12 @@ export function throwIfProviderLimit(messages: unknown[], label?: string): void 
 function throwIfAssistantError(messages: unknown[], label?: string): void {
   throwIfProviderLimit(messages, label);
   const err = lastAssistantError(messages);
+  if (err?.stopReason === "aborted") {
+    throw new WorkflowError(err.errorMessage || "Subagent session was aborted", WorkflowErrorCode.AGENT_ABORTED, {
+      recoverable: true,
+      agentLabel: label,
+    });
+  }
   if (err?.stopReason !== "error") return;
   throw new WorkflowError(
     err.errorMessage || "Provider ended the assistant turn with an error",
@@ -196,6 +202,7 @@ export async function resolveStructuredOutput<T>(
     await session.prompt(
       "You did not call the structured_output tool. Call structured_output now as your only action, with the required fields filled in. Do not write a prose answer.",
     );
+    if (options.signal?.aborted) throw new Error("Subagent was aborted");
     throwIfAssistantError(session.messages, options.label);
   }
   if (capture.called) return capture.value as T;

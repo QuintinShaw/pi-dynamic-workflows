@@ -6,8 +6,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai";
-import type { AgentUsage } from "../src/agent.js";
+import type { AgentRunOptions, AgentUsage } from "../src/agent.js";
 import { WorkflowError, WorkflowErrorCode } from "../src/errors.js";
+import { resumePreview } from "../src/resume-preview.js";
 import type { PersistedAgentState, PersistedRunState } from "../src/run-persistence.js";
 import { UsageLimitScheduler } from "../src/usage-limit-scheduler.js";
 import { _setPausedExecutionSettleTimeoutForTests, WorkflowManager } from "../src/workflow-manager.js";
@@ -539,23 +540,22 @@ test(
     const p0Started = new Promise<void>((resolve) => {
       markP0Started = resolve;
     });
-    const manager = new WorkflowManager({
-      cwd,
-      agent: {
-        async run(prompt, options) {
-          options?.onUsage?.({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, cost: 0 });
-          const attempt = (attempts.get(prompt) ?? 0) + 1;
-          attempts.set(prompt, attempt);
-          if (prompt === "p0" && attempt === 1) {
-            markP0Started();
-            await new Promise<void>((_resolve, reject) => {
-              options?.signal?.addEventListener("abort", () => reject(new Error("paused")), { once: true });
-            });
-          }
-          return `${prompt}-done`;
-        },
+    const managerAgent = {
+      async run(prompt: string, options?: AgentRunOptions) {
+        options?.onUsage?.({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, cost: 0 });
+        const attempt = (attempts.get(prompt) ?? 0) + 1;
+        attempts.set(prompt, attempt);
+        if (prompt === "p0" && attempt === 1) {
+          markP0Started();
+          await new Promise<void>((_resolve, reject) => {
+            options?.signal?.addEventListener("abort", () => reject(new Error("paused")), { once: true });
+          });
+        }
+        if (prompt === "p1" && attempt === 2) return "";
+        return `${prompt}-${attempt}-${"report".repeat(500)}`;
       },
-    });
+    };
+    const manager = new WorkflowManager({ cwd, agent: managerAgent });
     manager.on("error", () => {});
 
     const { runId, promise } = manager.startInBackground(threeParallelScript);
@@ -567,12 +567,39 @@ test(
     }
     assert.equal(manager.pause(runId), true);
 
-    assert.equal(await manager.resume(runId), true);
-    for (let i = 0; i < 2000 && manager.getRun(runId)?.status === "running"; i++) {
+    await promise.catch(() => {});
+    const paused = manager.getPersistence().load(runId);
+    assert.ok(paused);
+    assert.match(resumePreview(paused), /reuse 0, execute 3.*repeat: p1, p2.*replay-completed/s);
+    assert.match(resumePreview(paused, { resumeMode: "replay-completed" }), /reuse 2, execute 1/);
+    assert.match(resumePreview(paused, { script: "changed" }), /previous script only/);
+    const sequential = {
+      ...paused,
+      agents: paused.agents.map((row) => ({ ...row, dispatchGroup: undefined })),
+      script: twoAgentScript,
+    };
+    assert.doesNotMatch(resumePreview(sequential), /replay-completed/);
+    assert.match(resumePreview(sequential, { resumeMode: "replay-completed" }), /reuse 0, execute 3/);
+    assert.deepEqual(paused.journal?.map((e) => e.agentId).sort(), [2, 3]);
+    const cold = new WorkflowManager({ cwd, agent: managerAgent });
+    cold.on("error", () => {});
+    assert.equal(await cold.resume(runId), true);
+    for (let i = 0; i < 2000 && cold.getRun(runId)?.status === "running"; i++) {
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
 
-    const persisted = manager.getPersistence().load(runId);
+    const fresh = new WorkflowManager({ cwd });
+    const persisted = fresh.getPersistence().load(runId);
+    const navigator = new NavigatorModel(fresh);
+    assert.equal(persisted?.journal, undefined);
+    for (const label of ["p1", "p2"]) {
+      const rows = persisted?.agents.filter((row) => row.label === label) ?? [];
+      assert.equal(rows.length, 2);
+      assert.notEqual(rows[0].id, rows[1].id);
+      assert.equal(navigator.agentDetail(runId, rows[0].id)?.result, `${label}-1-${"report".repeat(500)}`);
+      if (label === "p1") assert.equal(rows[1].status, "error");
+      else assert.equal(rows[1].result, `p2-2-${"report".repeat(500)}`);
+    }
     assert.equal(persisted?.status, "completed");
     assert.equal(attempts.get("p0"), 2, "the gap call re-runs live");
     assert.equal(attempts.get("p1"), 2, "prefix policy: the gap also re-runs completed sibling p1");
@@ -7288,5 +7315,137 @@ return await agent('x')`;
     manager.on("deleted", ({ runId: id }: { runId: string }) => events.push(id));
     assert.equal(manager.deleteRun(runId), false, "nothing left to delete on disk");
     assert.deepEqual(events, [runId], "watchers still get the lifecycle fact");
+  }),
+);
+
+test(
+  "legacy journal replay preserves a later failed attempt and counts the replay in fleet diagnostics (#231)",
+  withTempCwd(async (cwd) => {
+    const script = `export const meta={name:"legacy",description:"legacy replay"}
+await agent("report",{label:"first"})
+await agent("cancel",{retries:0})`;
+    let cancel!: () => void;
+    const started = new Promise<void>((r) => {
+      cancel = r;
+    });
+    let attempts = 0;
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(prompt: string, opts?: AgentRunOptions) {
+          if (prompt === "report") {
+            attempts++;
+            return "original".repeat(200);
+          }
+          cancel();
+          return new Promise<string>((_, reject) =>
+            opts?.signal?.addEventListener("abort", () => reject(new Error("paused"))),
+          );
+        },
+      },
+    });
+    const { runId, promise } = manager.startInBackground(script);
+    await started;
+    manager.pause(runId);
+    await promise.catch(() => {});
+    const record = manager.getPersistence().load(runId);
+    assert.ok(record?.journal?.[0]);
+    delete record.journal[0].agentId;
+    record.agents.push({ ...record.agents[0], id: 3, status: "error", error: "second attempt failed", result: null });
+    delete record.agents[0].callId;
+    manager.getPersistence().save(record);
+    const cold = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(prompt: string) {
+          if (prompt === "report") attempts++;
+          throw new WorkflowError("cancelled", WorkflowErrorCode.AGENT_ABORTED, { recoverable: true });
+        },
+      },
+    });
+    assert.equal(await cold.resume(runId), true);
+    for (let i = 0; i < 2000 && cold.getRun(runId)?.status === "running"; i++)
+      await new Promise((r) => setTimeout(r, 1));
+    const final = cold.getPersistence().load(runId);
+    assert.equal(final?.status, "completed");
+    assert.equal(attempts, 1);
+    assert.equal(final.agents.length, 4);
+    assert.equal(final.agents[0].result, "original".repeat(200));
+    assert.equal(final.agents[2].status, "error");
+    assert.equal(final.agents[2].error, "second attempt failed");
+    assert.equal(final.agents.at(-1)?.errorCode, WorkflowErrorCode.AGENT_ABORTED);
+    assert.ok(!final.logs.some((line) => line.includes("no usable results")));
+  }),
+);
+
+test(
+  "resume preview respects a thread barrier and bounds terminal labels (#231)",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({ cwd, agent: fakeAgent() });
+    const script = `export const meta={name:"threads",description:"thread barrier"}
+ await parallel([()=>agent("a",{thread:"t"}),()=>agent("b",{label:"B"})])
+ await agent("c")
+ throw new Error("stop")`;
+    const { runId, promise } = manager.startInBackground(script);
+    manager.on("error", () => {});
+    await promise.catch(() => {});
+    const record = manager.getPersistence().load(runId);
+    assert.ok(record);
+    assert.equal(record.journal?.length, 2);
+    assert.equal(record.agents[0].replayBarrier, true);
+    record.agents[1].label = `B\n\x1b[31munsafe\x1b[0m\u202e${"x".repeat(5000)}`;
+    const text = resumePreview(record);
+    assert.ok(!text.includes("\x1b"));
+    assert.doesNotMatch(text, /replay-completed|\u202e|\[31m/);
+    assert.equal(text.split("\n").length, 2);
+    assert.ok(text.length < 250);
+    assert.match(resumePreview(record, { resumeMode: "replay-completed" }), /reuse 0, execute 3/);
+  }),
+);
+
+test(
+  "failed edited call with old journal invalidates the preview suffix across resumes (#231)",
+  withTempCwd(async (cwd) => {
+    const script = `export const meta={name:"edited",description:"edit"}
+ await agent("original",{retries:0})
+ await agent("downstream",{retries:0})
+ throw new Error("pause here")`;
+    const seen: string[] = [];
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(prompt: string) {
+          seen.push(prompt);
+          if (seen.length > 2) return "";
+          return "ok";
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const { runId, promise } = manager.startInBackground(script);
+    await promise.catch(() => {});
+    for (let i = 0; i < 2; i++) {
+      seen.length = 2;
+      assert.equal(
+        await manager.resume(runId, { script: script.replace("original", "edited"), resumeMode: "replay-completed" }),
+        true,
+      );
+      for (let j = 0; j < 2000 && manager.getRun(runId)?.status === "running"; j++)
+        await new Promise((r) => setTimeout(r, 1));
+      const record = manager.getPersistence().load(runId);
+      assert.ok(record);
+      assert.equal(record.journal?.length, 2);
+      assert.deepEqual(seen.slice(2), ["edited", "downstream"]);
+      assert.match(resumePreview(record), /reuse 0, execute 2/);
+    }
+    // Reverting the edit replays earlier rows, leaving later failure history intact.
+    const callsBefore = seen.length;
+    assert.equal(await manager.resume(runId, { script }), true);
+    for (let j = 0; j < 2000 && manager.getRun(runId)?.status === "running"; j++)
+      await new Promise((r) => setTimeout(r, 1));
+    const reverted = manager.getPersistence().load(runId);
+    assert.ok(reverted);
+    assert.equal(seen.length, callsBefore);
+    assert.match(resumePreview(reverted), /reuse 2, execute 0/);
   }),
 );

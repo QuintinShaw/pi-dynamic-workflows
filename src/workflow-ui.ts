@@ -26,7 +26,7 @@ import { Markdown, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } f
 import type { AgentUsage } from "./agent.js";
 import type { ThemeLike, WorkflowAgentSnapshot, WorkflowSnapshot } from "./display.js";
 import { aggregateAgentUsage, fmtCost, fmtTokenSegment, tokenFigures } from "./display.js";
-import type { PersistedRunState } from "./run-persistence.js";
+import { journalReports, type PersistedRunState } from "./run-persistence.js";
 import { runSummary } from "./run-record-store.js";
 import { registerSavedWorkflow, savedWorkflowCommandAvailability } from "./saved-commands.js";
 import type { WorkflowManager } from "./workflow-manager.js";
@@ -441,17 +441,9 @@ function persistedToSnapshot(p: PersistedRunState): WorkflowSnapshot {
   // and the journal, so rehydrate done agents by namespaced call identity. The
   // positional index remains a fallback for files written before callId existed.
   const agents = (Array.isArray(p.agents) ? p.agents : []).filter((agent) => agent && typeof agent === "object");
-  const journalByIndex = new Map<number, unknown>();
-  const journalByCallId = new Map<string, unknown>();
-  for (const entry of Array.isArray(p.journal) ? p.journal : []) {
-    if (entry && typeof entry === "object" && typeof entry.index === "number") {
-      journalByIndex.set(entry.index, entry.result);
-      journalByCallId.set(`${entry.runId ?? p.runId}:${entry.index}`, entry.result);
-    }
-  }
-  const snapshotAgents = agents.map((a, callIndex) => {
-    const journalResult = a.callId ? journalByCallId.get(a.callId) : journalByIndex.get(callIndex);
-    const result = a.result === undefined && a.status === "done" ? journalResult : a.result;
+  const reports = journalReports({ runId: p.runId, agents, journal: p.journal });
+  const snapshotAgents = agents.map((a) => {
+    const result = a.result === undefined ? reports.get(a)?.result : a.result;
     // resultPreview for string results is the result itself — no extra
     // stringify. Non-string results stringify ONCE here; callers browsing the
     // same run hit the cache below instead of re-stringifying per frame.
