@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { TSchema } from "typebox";
+import { Check } from "typebox/value";
 import type { AgentUsage } from "../src/agent.js";
 import { BUILTIN_WORKFLOW_NAMES } from "../src/builtin-workflows.js";
 import { WorkflowError, WorkflowErrorCode } from "../src/errors.js";
@@ -513,10 +515,21 @@ test(
     const manager = new WorkflowManager({ cwd, agent: toolFakeAgent() });
     manager.on("error", () => {});
     const tool = createWorkflowTool({ cwd, manager });
-    assert.ok(
-      (tool as { outputSchema?: unknown }).outputSchema,
-      "the declaration carries an outputSchema so codemode resolves structured data instead of prose",
+    const outputSchema = (tool as { outputSchema?: TSchema }).outputSchema;
+    assert.ok(outputSchema, "codemode uses outputSchema to resolve structured data");
+    const completed = { runId: "run", status: "completed" };
+    const tokenUsage = { input: 120, output: 30, total: 150, cost: 0.012 };
+    assert.equal(Check(outputSchema, completed), true);
+    assert.equal(Check(outputSchema, { ...completed, tokenUsage }), true);
+    assert.equal(
+      Check(outputSchema, {
+        ...completed,
+        tokenUsage: { ...tokenUsage, cacheRead: 40, cacheWrite: 5, estimated: true },
+      }),
+      true,
     );
+    assert.equal(Check(outputSchema, { ...completed, tokenUsage: { input: 120, output: 30, cost: 0.012 } }), false);
+    assert.equal(Check(outputSchema, { ...completed, tokenUsage: { ...tokenUsage, estimated: "true" } }), false);
 
     const started = await tool.execute("sc1", { script: resumeToolScript }, undefined, undefined, undefined);
     const startedRunId = (started.details as { runId?: string }).runId;
