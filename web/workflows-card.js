@@ -173,21 +173,42 @@ function viewKey(view) {
   return view ? JSON.stringify(view) : "";
 }
 
+/** The filter as the extension stores it: no control or format characters, at most 200. */
+function cleanFilter(text) {
+  return String(text || "")
+    .replace(/\p{Cc}|\p{Cf}/gu, "")
+    .slice(0, 200);
+}
+
+/** A row's identity: a run, a saved workflow or an agent, whatever its position. */
+function itemId(view) {
+  if (view.kind === "run") return `run:${view.runId}`;
+  if (view.kind === "saved") return `saved:${view.key}`;
+  if (view.kind === "agent") return `agent:${view.runId}:${view.agentId}`;
+  return "";
+}
+
+/** Keys that change something or move between views act once per press, never on auto-repeat. */
+const ONCE = new Set(["Enter", "ArrowRight", "ArrowLeft", "Escape", "q", "p", "x", "r", "s", "/"]);
+
 export default function workflowsCard(initial) {
   let card = initial;
   /** What the extension sent last. */
   let props = initial.props;
   /** The view drawn last, to tell a new view from an update of the same one. */
   let drawnView = "";
-  /** The row the keyboard is on, in the open list. */
+  /** The row the keyboard is on, in the open list, and its id, which outlives a redraw. */
   let selected = 0;
+  let selectedId = null;
+  /** Enter was pressed before the extension applied the typed filter: open once it has. */
+  let openWhenFiltered = false;
   /** An action waiting for a second press: { type, target, text }. */
   let confirm = null;
   /** A saved workflow being renamed: { key, draft }. */
   let renaming = null;
   /** Sections the person opened or closed, per view, so updates keep them. */
   const sections = new Map();
-  /** The rows the keyboard walks, with what Enter opens: { view, run?, saved? }. */
+  /** The rows the keyboard walks, with what Enter opens: { id, view, run?, saved? }. */
   let items = [];
   let filterTimer = null;
   /** What the body was drawn from last: view content plus the card's own state. */
@@ -221,8 +242,31 @@ export default function workflowsCard(initial) {
 
   filter.addEventListener("input", () => {
     clearTimeout(filterTimer);
-    filterTimer = setTimeout(() => send({ type: "filter", text: filter.value }), 150);
+    filterTimer = setTimeout(flushFilter, 150);
   });
+
+  /** Send the typed filter now if it has not been sent. */
+  function flushFilter() {
+    clearTimeout(filterTimer);
+    filterTimer = null;
+    if (!filterApplied()) send({ type: "filter", text: filter.value });
+  }
+
+  /** True once the props reflect what is typed, as the extension cleans it. */
+  function filterApplied() {
+    return cleanFilter(filter.value) === (props.filter || "");
+  }
+
+  /** Open the selected row, but only from a list that matches the typed filter. */
+  function openSelected() {
+    if (props.view.kind === "runs" && !filterApplied()) {
+      openWhenFiltered = true;
+      flushFilter();
+      return;
+    }
+    const item = current();
+    if (item) open(item.view);
+  }
 
   function ask(type, target, text) {
     confirm = { type, target, text };
@@ -247,7 +291,9 @@ export default function workflowsCard(initial) {
     if (type === "delete") ask("deleteSaved", { key: saved.key }, `Delete the saved workflow /${saved.name}?`);
     else if (type === "rename") {
       renaming = { key: saved.key, draft: saved.name };
-      draw();
+      // From the list, open the saved workflow with its rename box; draw() keeps it for that key.
+      if (props.view.kind === "saved" && props.view.key === saved.key) draw();
+      else open({ kind: "saved", key: saved.key });
     }
   }
 
@@ -282,6 +328,12 @@ export default function workflowsCard(initial) {
     return value?.truncated ? el("div", "wf-note", "Truncated here; the full text is in the run's record.") : null;
   }
 
+  /** A clipped value's text, with "…" where it was cut. */
+  function clipped(value) {
+    if (!value) return "";
+    return value.truncated ? `${value.text}…` : value.text;
+  }
+
   function row(dotStatus, name, meta, side, item) {
     const node = el("button", "wf-row");
     node.type = "button";
@@ -292,10 +344,12 @@ export default function workflowsCard(initial) {
     node.append(main);
     if (side) node.append(el("span", "wf-side", side));
     const index = items.length;
+    item.id = itemId(item.view);
     items.push(item);
     node.dataset.index = String(index);
     node.addEventListener("click", () => {
       selected = index;
+      selectedId = item.id;
       open(item.view);
     });
     return node;
@@ -403,6 +457,7 @@ export default function workflowsCard(initial) {
         );
       }
     }
+    if (run.phasesOmitted > 0) body.append(el("div", "wf-note", `${run.phasesOmitted} more phases not shown.`));
     if (run.agentsOmitted > 0) body.append(el("div", "wf-note", `${run.agentsOmitted} more agents not shown.`));
   }
 
@@ -414,7 +469,7 @@ export default function workflowsCard(initial) {
     body.append(sub);
     if (agent.error) {
       const code = agent.errorCode ? `${agent.errorCode}${agent.recoverable ? " (recoverable)" : ""}: ` : "";
-      body.append(el("div", "wf-error", `${code}${agent.error}`));
+      body.append(el("div", "wf-error", `${code}${clipped(agent.error)}`));
     }
     if (agent.result) {
       const result = agent.result;
@@ -486,7 +541,7 @@ export default function workflowsCard(initial) {
       input.addEventListener("keydown", (event) => {
         if (event.key === "Enter") {
           event.preventDefault();
-          commit();
+          if (!event.repeat) commit();
         }
       });
       form.append(input, button("Rename", "wf-button primary", commit));
@@ -510,11 +565,11 @@ export default function workflowsCard(initial) {
     const field = (label, value) => {
       if (value) fields.append(el("dt", "", label), el("dd", "", value));
     };
-    field("Description", saved.description);
+    field("Description", clipped(saved.description));
     field("Location", saved.location);
     field("Path", saved.path);
     field("Saved at", saved.savedAt);
-    field("Parameters", saved.parameters);
+    field("Parameters", clipped(saved.parameters));
     body.append(fields);
     const block = el("div", "wf-block");
     block.append(el("div", "wf-label", "Script"), pre(saved.script.text, ""));
@@ -539,7 +594,10 @@ export default function workflowsCard(initial) {
   }
 
   function markSelection(scroll) {
+    const byId = selectedId ? items.findIndex((item) => item.id === selectedId) : -1;
+    if (byId >= 0) selected = byId;
     if (selected >= items.length) selected = Math.max(0, items.length - 1);
+    selectedId = items[selected] ? items[selected].id : null;
     for (const node of body.querySelectorAll(".wf-row")) {
       const on = Number(node.dataset.index) === selected;
       node.classList.toggle("sel", on);
@@ -554,7 +612,9 @@ export default function workflowsCard(initial) {
     const sameView = key === drawnView;
     if (!sameView) {
       selected = 0;
+      selectedId = null;
       confirm = null;
+      openWhenFiltered = false;
       if (!renaming || view.kind !== "saved" || renaming.key !== view.key) renaming = null;
     }
     drawnView = key;
@@ -575,30 +635,55 @@ export default function workflowsCard(initial) {
     }
     items = [];
     body.replaceChildren();
-    if (view.kind === "run" && props.run) drawRun();
+    if (props.tooLarge) drawTooLarge();
+    else if (view.kind === "run" && props.run) drawRun();
     else if (view.kind === "agent" && props.agent) drawAgent();
     else if (view.kind === "saved" && props.savedDetail) drawSaved();
     else drawRuns();
     drawFoot(view.kind);
     markSelection(false);
     if (!sameView) body.scrollTop = 0;
-    else if (view.kind === "agent" && props.agent.status === "running" && atBottom) body.scrollTop = body.scrollHeight;
-    else body.scrollTop = scrollTop;
+    else if (view.kind === "agent" && props.agent && props.agent.status === "running" && atBottom) {
+      body.scrollTop = body.scrollHeight;
+    } else body.scrollTop = scrollTop;
+    if (openWhenFiltered && view.kind === "runs" && filterApplied()) {
+      openWhenFiltered = false;
+      openSelected();
+    }
+  }
+
+  function drawTooLarge() {
+    body.append(el("div", "wf-empty", "This is too large to show here. Go back, or filter to narrow the list."));
   }
 
   function current() {
     return items[selected];
   }
 
+  /** Move the keyboard's row to `index`, kept by the row's id across redraws. */
+  function select(index) {
+    selected = Math.max(0, Math.min(items.length - 1, index));
+    selectedId = items[selected] ? items[selected].id : null;
+    markSelection(true);
+  }
+
   function onKey(event) {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const key = event.key;
     const typing = event.target instanceof HTMLInputElement;
+    // Holding a key down must not act twice: a held x would otherwise confirm its own stop.
+    // In a text box only Enter and Esc act, so letters there still repeat as typing.
+    if (event.repeat && ONCE.has(key) && (!typing || key === "Enter" || key === "Escape")) {
+      event.preventDefault();
+      return;
+    }
     if (typing) {
       if (key === "Escape") {
         event.preventDefault();
         if (renaming) cancelRename();
         else {
+          clearTimeout(filterTimer);
+          openWhenFiltered = false;
           if (filter.value) {
             filter.value = "";
             send({ type: "filter", text: "" });
@@ -608,15 +693,19 @@ export default function workflowsCard(initial) {
       } else if ((key === "ArrowDown" || key === "Enter") && event.target === filter) {
         event.preventDefault();
         filter.blur();
-        if (key === "Enter" && current()) open(current().view);
+        if (key === "Enter") openSelected();
+        else flushFilter();
       }
       return;
     }
+    // A focused button answers Enter and Space itself, as everywhere else: Cancel cancels.
+    if ((key === "Enter" || key === " ") && event.target instanceof HTMLButtonElement) return;
     if (confirm) {
+      // Only a fresh press of the same key confirms, as in the TUI; Enter does not.
       const again =
         (confirm.type === "pause" && key === "p") ||
         ((confirm.type === "stop" || confirm.type === "deleteSaved") && key === "x");
-      if (again || key === "Enter") {
+      if (again) {
         event.preventDefault();
         settle(true);
       } else if (key === "Escape") {
@@ -641,26 +730,22 @@ export default function workflowsCard(initial) {
           ? item.saved
           : null;
     let handled = true;
-    if ((key === "ArrowDown" || key === "j") && list) {
-      selected = Math.min(items.length - 1, selected + 1);
-      markSelection(true);
-    } else if ((key === "ArrowUp" || key === "k") && list) {
-      selected = Math.max(0, selected - 1);
-      markSelection(true);
-    } else if ((key === "ArrowDown" || key === "j") && !list) body.scrollBy(0, 40);
+    if ((key === "ArrowDown" || key === "j") && list) select(selected + 1);
+    else if ((key === "ArrowUp" || key === "k") && list) select(selected - 1);
+    else if ((key === "ArrowDown" || key === "j") && !list) body.scrollBy(0, 40);
     else if ((key === "ArrowUp" || key === "k") && !list) body.scrollBy(0, -40);
     else if (key === "Home" || key === "g") {
-      selected = 0;
-      if (list) markSelection(true);
+      if (list) select(0);
       else body.scrollTop = 0;
     } else if (key === "End" || key === "G") {
-      selected = Math.max(0, items.length - 1);
-      if (list) markSelection(true);
+      if (list) select(items.length - 1);
       else body.scrollTop = body.scrollHeight;
-    } else if ((key === "Enter" || key === "ArrowRight") && list && item) open(item.view);
+    } else if ((key === "Enter" || key === "ArrowRight") && list) openSelected();
     else if (key === "Escape" || key === "ArrowLeft") {
       // As the TUI: Esc first clears a filter, then closes from the top.
-      if (view.kind === "runs" && key === "Escape" && props.filter) {
+      if (view.kind === "runs" && key === "Escape" && (props.filter || filter.value)) {
+        clearTimeout(filterTimer);
+        openWhenFiltered = false;
         filter.value = "";
         send({ type: "filter", text: "" });
       } else if (view.kind === "runs") card.cancel();
