@@ -20,6 +20,7 @@
     "skills/",
     "src/",
     "assets/readme/",
+    "web/",
     "README.md"
   ],
   "scripts": {
@@ -96,6 +97,7 @@
     "@earendil-works/pi-coding-agent": "latest",
     "@earendil-works/pi-tui": "latest",
     "fast-check": "^4.8.0",
+    "happy-dom": "^21.0.4",
     "tsx": "latest",
     "typebox": "latest",
     "typescript": "latest"
