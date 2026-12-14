@@ -117,6 +117,11 @@ function mount(
   };
   const instance = workflowsCard(api);
   /** Hand the queued messages to the extension, then draw its new props, as Pi Web does. */
+  function deliverOne() {
+    assert.ok(queue.length);
+    host.claim.onMessage(queue.shift());
+    refresh();
+  }
   function deliver() {
     while (queue.length) host.claim.onMessage(queue.shift());
     refresh();
@@ -161,6 +166,7 @@ function mount(
     document,
     sent,
     deliver,
+    deliverOne,
     refresh,
     press,
     type,
@@ -280,6 +286,105 @@ test("Enter right after typing a filter opens a row of the filtered list, never 
     await sleep(200);
     assert.equal(card.sent.filter((m) => m.type === "open").length, 1);
   } finally {
+    await card.close();
+  }
+});
+
+test("pending filters block actions on stale runs and saved rows, including clicks", async () => {
+  const card = mount({ deferred: true });
+  try {
+    const filter = card.$<HTMLInputElement>(".wf-filter");
+    assert.ok(filter);
+    card.type(filter, "nightly");
+    card.press("ArrowDown");
+    for (const key of ["r", "s", "p", "p", "x", "x", "End", "r", "x", "x"]) card.press(key);
+    card.$(".wf-row")?.click();
+    assert.deepEqual(
+      card.sent.map((m) => m.type),
+      ["filter"],
+    );
+    assert.ok(card.$(".wf-confirm[hidden]"));
+    card.deliver();
+    card.press("r");
+    card.deliver();
+    assert.ok(card.$(".wf-rename input"));
+  } finally {
+    await card.close();
+  }
+});
+
+test("Enter waits for the latest query even when an earlier response arrives after blur", async () => {
+  const card = mount({ deferred: true });
+  try {
+    const filter = card.$<HTMLInputElement>(".wf-filter");
+    assert.ok(filter);
+    card.type(filter, "nightly");
+    card.press("ArrowDown");
+    card.type(filter, "nomatch");
+    card.press("Enter");
+    card.deliverOne();
+    assert.equal(filter.value, "nomatch");
+    card.press("r");
+    card.deliverOne();
+    assert.match(card.text(), /No matching workflows/);
+    assert.deepEqual(
+      card.sent.map((m) => m.type),
+      ["filter", "filter"],
+    );
+    assert.equal(card.view().kind, "runs");
+  } finally {
+    await card.close();
+  }
+});
+
+test("repeated queries wait for their own response and Escape cancels deferred opening", async () => {
+  const card = mount({ deferred: true });
+  try {
+    const filter = card.$<HTMLInputElement>(".wf-filter");
+    assert.ok(filter);
+    for (const query of ["nightly", "xxx", "nightly"]) {
+      card.type(filter, query);
+      card.press("Enter");
+    }
+    card.deliverOne();
+    card.deliverOne();
+    assert.equal(card.sent.length, 3);
+    card.deliverOne();
+    assert.equal(card.sent.at(-1)?.type, "open");
+    card.deliver();
+    card.press("Escape");
+    card.deliver();
+    card.type(filter, "a".repeat(500));
+    card.press("Enter");
+    assert.equal(card.sent.at(-1)?.text, "a".repeat(200));
+    card.press("Escape");
+    card.deliverOne();
+    card.deliverOne();
+    assert.equal(filter.value, "");
+    assert.equal(card.sent.filter((m) => m.type === "open").length, 1);
+  } finally {
+    await card.close();
+  }
+});
+
+test("a late filter response updates the list without opening a row after timeout", async (t) => {
+  const card = mount({ deferred: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const filter = card.$<HTMLInputElement>(".wf-filter");
+    assert.ok(filter);
+    card.type(filter, "nightly");
+    card.press("Enter");
+    t.mock.timers.tick(5001);
+    card.deliverOne();
+    assert.equal(card.view().kind, "runs");
+    assert.deepEqual(
+      card.sent.map((m) => m.type),
+      ["filter"],
+    );
+    assert.match(card.$(".wf-row.sel")?.textContent ?? "", /nightly/);
+  } finally {
+    t.mock.timers.reset();
     await card.close();
   }
 });

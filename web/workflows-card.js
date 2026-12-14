@@ -166,7 +166,7 @@ function viewContent(props) {
   if (view.kind === "run") return props.run;
   if (view.kind === "agent") return [props.run?.name, props.agent];
   if (view.kind === "saved") return props.savedDetail;
-  return [props.runs, props.saved, props.omitted, props.filter];
+  return [props.runs, props.saved, props.omitted, props.filter, props.filterId];
 }
 
 function viewKey(view) {
@@ -201,7 +201,8 @@ export default function workflowsCard(initial) {
   let selected = 0;
   let selectedId = null;
   /** Enter was pressed before the extension applied the typed filter: open once it has. */
-  let openWhenFiltered = false;
+  let openTimer = null;
+  let filterId = props?.filterId ?? 0;
   /** An action waiting for a second press: { type, target, text }. */
   let confirm = null;
   /** A saved workflow being renamed: { key, draft }. */
@@ -226,7 +227,7 @@ export default function workflowsCard(initial) {
   filter.type = "search";
   filter.placeholder = "Filter";
   filter.setAttribute("aria-label", "Filter runs and saved workflows");
-  const close = button("×", "wf-icon", () => card.cancel());
+  const close = button("×", "wf-icon", closeCard);
   close.setAttribute("aria-label", "Close");
   close.title = "Close";
   head.append(crumbs, filter, close);
@@ -238,10 +239,35 @@ export default function workflowsCard(initial) {
   card.el.appendChild(root);
 
   const send = (message) => card.send(message);
-  const open = (view) => send({ type: "open", view });
+  function closeCard() {
+    cancelOpen();
+    clearTimeout(filterTimer);
+    card.cancel();
+  }
+
+  function cancelOpen() {
+    clearTimeout(openTimer);
+    openTimer = null;
+  }
+
+  function open(view) {
+    cancelOpen();
+    send({ type: "open", view });
+  }
+
+  function clearFilter() {
+    cancelOpen();
+    filter.value = "";
+    flushFilter();
+  }
 
   filter.addEventListener("input", () => {
     clearTimeout(filterTimer);
+    cancelOpen();
+    if (confirm) {
+      confirm = null;
+      draw();
+    }
     filterTimer = setTimeout(flushFilter, 150);
   });
 
@@ -249,18 +275,19 @@ export default function workflowsCard(initial) {
   function flushFilter() {
     clearTimeout(filterTimer);
     filterTimer = null;
-    if (!filterApplied()) send({ type: "filter", text: filter.value });
+    if (!filterApplied()) send({ type: "filter", text: cleanFilter(filter.value), filterId: ++filterId });
   }
 
   /** True once the props reflect what is typed, as the extension cleans it. */
   function filterApplied() {
-    return cleanFilter(filter.value) === (props.filter || "");
+    return filterId === (props.filterId ?? 0) && cleanFilter(filter.value) === (props.filter || "");
   }
 
   /** Open the selected row, but only from a list that matches the typed filter. */
   function openSelected() {
     if (props.view.kind === "runs" && !filterApplied()) {
-      openWhenFiltered = true;
+      cancelOpen();
+      openTimer = setTimeout(cancelOpen, 5000);
       flushFilter();
       return;
     }
@@ -348,6 +375,7 @@ export default function workflowsCard(initial) {
     items.push(item);
     node.dataset.index = String(index);
     node.addEventListener("click", () => {
+      if (props.view.kind === "runs" && !filterApplied()) return;
       selected = index;
       selectedId = item.id;
       open(item.view);
@@ -614,7 +642,10 @@ export default function workflowsCard(initial) {
       selected = 0;
       selectedId = null;
       confirm = null;
-      openWhenFiltered = false;
+      cancelOpen();
+      clearTimeout(filterTimer);
+      filter.value = props.filter || "";
+      filterId = props.filterId ?? 0;
       if (!renaming || view.kind !== "saved" || renaming.key !== view.key) renaming = null;
     }
     drawnView = key;
@@ -625,7 +656,7 @@ export default function workflowsCard(initial) {
     const atBottom = body.scrollHeight - body.clientHeight - scrollTop < 4;
     drawCrumbs();
     filter.hidden = view.kind !== "runs";
-    if (document.activeElement !== filter && filter.value !== props.filter) filter.value = props.filter || "";
+    if (document.activeElement !== filter && filterApplied()) filter.value = props.filter || "";
     confirmBar.hidden = !confirm;
     confirmBar.replaceChildren();
     if (confirm) {
@@ -646,8 +677,8 @@ export default function workflowsCard(initial) {
     else if (view.kind === "agent" && props.agent && props.agent.status === "running" && atBottom) {
       body.scrollTop = body.scrollHeight;
     } else body.scrollTop = scrollTop;
-    if (openWhenFiltered && view.kind === "runs" && filterApplied()) {
-      openWhenFiltered = false;
+    if (openTimer !== null && view.kind === "runs" && filterApplied()) {
+      cancelOpen();
       openSelected();
     }
   }
@@ -682,12 +713,7 @@ export default function workflowsCard(initial) {
         event.preventDefault();
         if (renaming) cancelRename();
         else {
-          clearTimeout(filterTimer);
-          openWhenFiltered = false;
-          if (filter.value) {
-            filter.value = "";
-            send({ type: "filter", text: "" });
-          }
+          clearFilter();
           filter.blur();
         }
       } else if ((key === "ArrowDown" || key === "Enter") && event.target === filter) {
@@ -716,7 +742,8 @@ export default function workflowsCard(initial) {
     }
     const view = props?.view ? props.view : { kind: "runs" };
     const list = view.kind === "runs" || view.kind === "run";
-    const item = current();
+    // Keep shortcuts inert while these rows still belong to an earlier query.
+    const item = view.kind === "runs" && !filterApplied() ? null : current();
     const run =
       (view.kind === "run" || view.kind === "agent") && props.run
         ? { runId: props.run.runId, name: props.run.name }
@@ -743,14 +770,11 @@ export default function workflowsCard(initial) {
     } else if ((key === "Enter" || key === "ArrowRight") && list) openSelected();
     else if (key === "Escape" || key === "ArrowLeft") {
       // As the TUI: Esc first clears a filter, then closes from the top.
-      if (view.kind === "runs" && key === "Escape" && (props.filter || filter.value)) {
-        clearTimeout(filterTimer);
-        openWhenFiltered = false;
-        filter.value = "";
-        send({ type: "filter", text: "" });
-      } else if (view.kind === "runs") card.cancel();
+      if (view.kind === "runs" && key === "Escape" && (props.filter || filter.value || !filterApplied())) {
+        clearFilter();
+      } else if (view.kind === "runs") closeCard();
       else send({ type: "back" });
-    } else if (key === "q") card.cancel();
+    } else if (key === "q") closeCard();
     else if (key === "/" && view.kind === "runs") filter.focus();
     else if (key === "p" && run) runAction("pause", run);
     else if (key === "x" && run) runAction("stop", run);
@@ -767,11 +791,13 @@ export default function workflowsCard(initial) {
 
   return {
     update(next) {
+      if (next.props?.view?.kind === "runs" && (next.props.filterId ?? 0) < filterId) return;
       card = next;
       props = next.props;
       draw();
     },
     dispose() {
+      cancelOpen();
       clearTimeout(filterTimer);
       document.removeEventListener("keydown", onKey);
       style.remove();

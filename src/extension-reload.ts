@@ -98,12 +98,8 @@ export function handoffWorkflowRuntime(runtime: WorkflowReloadRuntime, ttlMs: nu
 }
 
 /**
- * Claim a staged runtime. `cwd` is accepted for API compatibility with tests
- * and callers that want to assert project identity after the claim; the slot
- * itself is process-wide. When `cwd` is provided and the staged runtime's
- * project path (runtime.cwd / manager.getCwd()) is a different resolved path,
- * the claim still succeeds — the caller (extension factory / session_start)
- * decides keep vs rebuild. Returns undefined only when nothing is staged.
+ * Take the staged runtime, optionally matching the staged, manager or launch
+ * directory. A mismatch leaves the process-wide slot available for its owner.
  *
  * Prefer {@link claimWorkflowRuntime} for version-aware claiming.
  */
