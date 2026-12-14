@@ -33,7 +33,7 @@ export const WORKFLOW_COMPREHENSION_SCENARIO_IDS = COMPREHENSION_SCENARIOS.map((
 export const WORKFLOW_AUTHORING_FROZEN_FILES = [
   {
     path: "skills/workflow-authoring/SKILL.md",
-    sha256: "ed97fd2dd191b0a6c591a2083594a238bd1950f554c38982a2388fe43f6641ef",
+    sha256: "0be0bf811b0dcdf3addaf731b5eb07ccc21cb42fc207b0f6fb8a2bd56c9630db",
   },
   {
     path: "skills/workflow-authoring/references/runtime.md",
