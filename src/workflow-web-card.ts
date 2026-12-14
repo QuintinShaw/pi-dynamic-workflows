@@ -52,7 +52,7 @@ export type WebCardView =
 export type WebCardMessage =
   | { type: "open"; view: WebCardView }
   | { type: "back" }
-  | { type: "filter"; text: string }
+  | { type: "filter"; text: string; filterId?: number }
   | { type: "pause" | "stop" | "restart" | "save"; runId: string }
   | { type: "deleteSaved"; key: string }
   | { type: "renameSaved"; key: string; name: string };
@@ -138,6 +138,7 @@ export interface WebSavedDetail {
 export interface WebCardProps {
   view: WebCardView;
   filter: string;
+  filterId: number;
   runs: WebRunRow[];
   saved: WebSavedRow[];
   /** Rows left out of `runs` and `saved` to stay within the props budget. */
@@ -285,20 +286,22 @@ function isId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_ID_CHARS;
 }
 
-function isView(value: unknown): value is WebCardView {
-  if (!value || typeof value !== "object") return false;
-  const view = value as Record<string, unknown>;
-  switch (view.kind) {
+/** Rebuild from bounded fields only. Never echo arbitrary message properties into props. */
+function parseView(value: unknown): WebCardView | undefined {
+  if (!value || typeof value !== "object") return;
+  const { kind, runId, agentId, key } = value as Record<string, unknown>;
+  switch (kind) {
     case "runs":
-      return true;
+      return { kind };
     case "run":
-      return isId(view.runId);
+      if (isId(runId)) return { kind, runId };
+      break;
     case "agent":
-      return isId(view.runId) && Number.isSafeInteger(view.agentId);
+      if (isId(runId) && typeof agentId === "number" && Number.isSafeInteger(agentId)) return { kind, runId, agentId };
+      break;
     case "saved":
-      return isId(view.key);
-    default:
-      return false;
+      if (isId(key)) return { kind, key };
+      break;
   }
 }
 
@@ -319,6 +322,7 @@ export function createWorkflowsWebCard(options: {
   const { model, actions, notify } = options;
   let view: WebCardView = { kind: "runs" };
   let filter = "";
+  let filterId = 0;
 
   const findSaved = (key: string) => model.saved().find((workflow) => savedKey(workflow) === key);
 
@@ -331,6 +335,7 @@ export function createWorkflowsWebCard(options: {
     const props: WebCardProps = {
       view,
       filter,
+      filterId,
       runs: runItems.slice(0, caps.runs).map(({ row }) => ({
         runId: row.runId,
         name: line(row.name),
@@ -449,7 +454,7 @@ export function createWorkflowsWebCard(options: {
     const key = typeof message.key === "string" ? message.key : undefined;
     switch (message.type) {
       case "open":
-        if (isView(message.view)) view = message.view;
+        view = parseView(message.view) ?? view;
         return;
       case "back":
         if (view.kind === "agent") view = { kind: "run", runId: view.runId };
@@ -457,6 +462,11 @@ export function createWorkflowsWebCard(options: {
         return;
       case "filter":
         if (typeof message.text === "string") {
+          const id = message.filterId;
+          if (id !== undefined) {
+            if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= filterId) return;
+            filterId = id;
+          }
           filter = message.text.replace(/\p{Cc}|\p{Cf}/gu, "").slice(0, MAX_FILTER_CHARS);
         }
         return;
@@ -508,12 +518,13 @@ export function createWorkflowsWebCard(options: {
 
   /**
    * Last resort when even the smallest caps are over budget: the open view with its lists and
-   * detail left out. Every field in it is bounded (ids by {@link isView}, the filter by
+   * detail left out. Every field in it is bounded (ids by {@link parseView}, the filter by
    * MAX_FILTER_CHARS; JSON escapes at most six characters for one), so it is a few KiB at most.
    */
   const tooLarge = (props: WebCardProps): WebCardProps => ({
     view: props.view,
     filter,
+    filterId,
     runs: [],
     saved: [],
     omitted: { runs: props.runs.length + props.omitted.runs, saved: props.saved.length + props.omitted.saved },

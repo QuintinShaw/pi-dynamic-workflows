@@ -261,6 +261,20 @@ test("views with an id too long to be real are refused", () => {
   cancel();
 });
 
+test("open only retains whitelisted view fields and obsolete filters cannot replace the latest query", () => {
+  const { props, send, cancel } = open();
+  for (const view of [{ kind: "runs" }, { kind: "run", runId: "run-1" }]) {
+    send({ type: "open", view: { ...view, extra: "x".repeat(65400) } });
+    const shown = props();
+    assert.deepEqual(shown.view, view);
+    assert.ok(propsLength(shown) <= WEB_CARD_PROPS_BUDGET);
+  }
+  send({ type: "filter", text: "nightly", filterId: 2 });
+  send({ type: "filter", text: "old", filterId: 1 });
+  assert.equal(props().filter, "nightly");
+  cancel();
+});
+
 test("every clipped field keeps a mark that it was cut", () => {
   const long = "w".repeat(80_000);
   const agents = [agent(1, "p".repeat(500), "error", { label: long, error: long, model: long })];
