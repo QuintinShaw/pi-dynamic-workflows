@@ -1862,6 +1862,47 @@ describe("installResultDelivery", () => {
     assert.equal(calls.length, 0);
   });
 
+  it("delivers one deduplicated insufficient-balance notice naming route and top-up remedy", async () => {
+    const pi = createMockPi();
+    const manager = createMockManager(makeRun());
+    const opencode402 =
+      '402 {"type":"error","error":{"type":"invalid_request_error","message":"Insufficient balance. Top up at https://opencode.ai/console/wrk_01KFNS9NNYXKM6MXNSBQXDKPXK/billing?credits=1."}}';
+
+    setup(pi, manager);
+    const payload = {
+      runId: "test-run-1",
+      reason: "insufficient_balance",
+      model: "opencode-go/qwen3.7-plus",
+      remedy: "Top up at https://opencode.ai/console/wrk_01KFNS9NNYXKM6MXNSBQXDKPXK/billing?credits=1",
+      error: { message: opencode402, model: "opencode-go/qwen3.7-plus" },
+    };
+    manager.emit("paused", payload);
+    manager.emit("paused", payload);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const calls = piCalls(pi);
+    assert.equal(calls.length, 1, "repeat balance-wall notice is suppressed");
+    assert.ok(calls[0].content.includes("opencode-go/qwen3.7-plus"), "names the exhausted route");
+    assert.ok(
+      calls[0].content.includes("https://opencode.ai/console/wrk_01KFNS9NNYXKM6MXNSBQXDKPXK/billing?credits=1"),
+      "names the top-up remedy",
+    );
+    assert.ok(calls[0].content.includes("Auto-resume is disabled"), "explains auto-resume is disabled");
+    assert.ok(calls[0].content.includes("/workflows resume test-run-1"), "names manual resume command");
+    assert.ok(!calls[0].content.includes('{"type":"error"'), "does not leak raw JSON wrapper");
+
+    // Even after the first delivery finishes, a repeated pause without resume stays suppressed.
+    manager.emit("paused", payload);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(piCalls(pi).length, 1, "same pause cycle stays suppressed even after first delivery ACK");
+
+    // Manual resume clears suppression so a subsequent pause delivers once again.
+    manager.emit("resumed", { runId: "test-run-1" });
+    manager.emit("paused", payload);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(piCalls(pi).length, 2, "resumed run can report a fresh balance pause once");
+  });
+
   it("does not deliver or trigger a turn when a real background run is manually paused, then resumes only explicitly", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "pi-dw-pause-delivery-"));
     const agent = controlledAgent();

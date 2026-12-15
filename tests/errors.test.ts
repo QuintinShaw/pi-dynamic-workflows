@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   classifyProviderLimit,
+  extractProviderErrorMessage,
+  isProviderInsufficientBalance,
+  isProviderPauseError,
   isProviderUsageLimit,
   WorkflowError,
   WorkflowErrorCode,
@@ -25,13 +28,45 @@ describe("classifyProviderLimit", () => {
       "out of  included usage",
     ];
     for (const text of cases) {
-      assert.equal(classifyProviderLimit(text).matched, true, `should match: ${text}`);
+      const result = classifyProviderLimit(text);
+      assert.equal(result.matched, true, `should match: ${text}`);
+      assert.equal(result.kind, "usage_limit", `should classify as usage_limit: ${text}`);
     }
   });
 
-  it("does NOT match benign text or unrelated errors", () => {
+  it("classifies 402 and insufficient-balance walls as balance_exhausted and extracts top-up remedy", () => {
+    const opencode402 =
+      '402 {"type":"error","error":{"type":"invalid_request_error","message":"Insufficient balance. Top up at https://opencode.ai/console/wrk_01KFNS9NNYXKM6MXNSBQXDKPXK/billing?credits=1."}}';
+    const r1 = classifyProviderLimit(opencode402);
+    assert.equal(r1.matched, true);
+    assert.equal(r1.kind, "balance_exhausted");
+    assert.equal(r1.resetHint, undefined);
+    assert.equal(r1.remedy, "Top up at https://opencode.ai/console/wrk_01KFNS9NNYXKM6MXNSBQXDKPXK/billing?credits=1");
+    assert.equal(
+      extractProviderErrorMessage(opencode402),
+      "402 Insufficient balance. Top up at https://opencode.ai/console/wrk_01KFNS9NNYXKM6MXNSBQXDKPXK/billing?credits=1.",
+    );
+
+    const otherCases = [
+      "402 Payment Required",
+      "HTTP 402: insufficient credits",
+      "402 Insufficient account funds",
+      "Credit balance is too low. Add more credits at https://console.example.com/billing",
+      "Your available balance is zero. Please purchase credits.",
+    ];
+    for (const text of otherCases) {
+      const result = classifyProviderLimit(text);
+      assert.equal(result.matched, true, `should match: ${text}`);
+      assert.equal(result.kind, "balance_exhausted", `should classify as balance_exhausted: ${text}`);
+    }
+  });
+
+  it("does NOT match benign text, unrelated numbers like line 402, or transient 5xx errors", () => {
     for (const text of [
       "file not found",
+      "file line 402 not found",
+      "502 Bad Gateway",
+      "503 Service Unavailable",
       "TypeError: x is not a function",
       "agent exploded",
       "overloaded_error",
@@ -73,6 +108,18 @@ describe("wrapError provider-limit classification", () => {
     assert.equal(e.agentLabel, "a");
   });
 
+  it("classifies a thrown 402/insufficient-balance Error as non-recoverable PROVIDER_INSUFFICIENT_BALANCE", () => {
+    const e = wrapError(
+      new Error("402 Insufficient balance. Top up at https://opencode.ai/console/billing?credits=1."),
+      { agentLabel: "key-test", model: "opencode-go/qwen3.7-plus" },
+    );
+    assert.equal(e.code, WorkflowErrorCode.PROVIDER_INSUFFICIENT_BALANCE);
+    assert.equal(e.recoverable, false);
+    assert.equal(e.agentLabel, "key-test");
+    assert.equal(e.model, "opencode-go/qwen3.7-plus");
+    assert.equal(e.remedy, "Top up at https://opencode.ai/console/billing?credits=1");
+  });
+
   it("keeps transient overloaded/5xx errors as recoverable AGENT_EXECUTION_ERROR (not a quota pause)", () => {
     const e = wrapError(new Error("overloaded_error: server is busy"));
     assert.equal(e.code, WorkflowErrorCode.AGENT_EXECUTION_ERROR);
@@ -85,13 +132,19 @@ describe("wrapError provider-limit classification", () => {
   });
 });
 
-describe("isProviderUsageLimit", () => {
-  it("is true only for a PROVIDER_USAGE_LIMIT WorkflowError", () => {
-    assert.equal(
-      isProviderUsageLimit(new WorkflowError("x", WorkflowErrorCode.PROVIDER_USAGE_LIMIT, { recoverable: false })),
-      true,
-    );
-    assert.equal(isProviderUsageLimit(new WorkflowError("x", WorkflowErrorCode.SCHEMA_NONCOMPLIANCE)), false);
+describe("isProviderUsageLimit / isProviderInsufficientBalance / isProviderPauseError", () => {
+  it("distinguishes usage limits from insufficient-balance errors while grouping both as pause errors", () => {
+    const usage = new WorkflowError("x", WorkflowErrorCode.PROVIDER_USAGE_LIMIT, { recoverable: false });
+    const balance = new WorkflowError("x", WorkflowErrorCode.PROVIDER_INSUFFICIENT_BALANCE, { recoverable: false });
+    const other = new WorkflowError("x", WorkflowErrorCode.SCHEMA_NONCOMPLIANCE);
+
+    assert.equal(isProviderUsageLimit(usage), true);
+    assert.equal(isProviderUsageLimit(balance), false);
+    assert.equal(isProviderInsufficientBalance(balance), true);
+    assert.equal(isProviderInsufficientBalance(usage), false);
+    assert.equal(isProviderPauseError(usage), true);
+    assert.equal(isProviderPauseError(balance), true);
+    assert.equal(isProviderPauseError(other), false);
     assert.equal(isProviderUsageLimit(new Error("usage limit")), false);
   });
 });

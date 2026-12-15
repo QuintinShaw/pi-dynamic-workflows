@@ -130,27 +130,34 @@ export function lastAssistantError(messages: unknown[]): { stopReason?: string; 
 }
 
 /**
- * If the subagent's turn ended in a provider usage/quota/rate-limit error, throw a
- * PROVIDER_USAGE_LIMIT WorkflowError carrying the real provider message + reset hint.
- * Gated on stopReason === "error" so a successful turn whose text merely mentions
- * "rate limit" is never misclassified. recoverable:false so the run checkpoints
- * (paused) rather than being retried into the same wall or collapsed to a silent null.
+ * If the subagent's turn ended in a provider usage/quota/rate-limit or
+ * insufficient-balance error, throw the corresponding non-recoverable
+ * WorkflowError carrying the real provider message, model route, and reset hint
+ * or top-up remedy. Gated on stopReason === "error" so a successful turn whose
+ * text merely mentions "rate limit" or "402" is never misclassified.
  */
-export function throwIfProviderLimit(messages: unknown[], label?: string): void {
+export function throwIfProviderLimit(messages: unknown[], label?: string, model?: string): void {
   const err = lastAssistantError(messages);
   if (err?.stopReason !== "error") return;
-  const { matched, resetHint } = classifyProviderLimit(err.errorMessage);
-  if (!matched) return;
+  const limit = classifyProviderLimit(err.errorMessage);
+  if (!limit.matched) return;
+  if (limit.kind === "balance_exhausted") {
+    throw new WorkflowError(
+      err.errorMessage ?? "Provider insufficient balance",
+      WorkflowErrorCode.PROVIDER_INSUFFICIENT_BALANCE,
+      { recoverable: false, agentLabel: label, model, remedy: limit.remedy },
+    );
+  }
   throw new WorkflowError(
     err.errorMessage ?? "Provider usage/quota limit reached",
     WorkflowErrorCode.PROVIDER_USAGE_LIMIT,
-    { recoverable: false, agentLabel: label, resetHint },
+    { recoverable: false, agentLabel: label, model, resetHint: limit.resetHint },
   );
 }
 
 /** Preserve terminal provider errors instead of treating their missing text as empty output. */
-function throwIfAssistantError(messages: unknown[], label?: string): void {
-  throwIfProviderLimit(messages, label);
+function throwIfAssistantError(messages: unknown[], label?: string, model?: string): void {
+  throwIfProviderLimit(messages, label, model);
   const err = lastAssistantError(messages);
   if (err?.stopReason === "aborted") {
     throw new WorkflowError(err.errorMessage || "Subagent session was aborted", WorkflowErrorCode.AGENT_ABORTED, {
@@ -184,7 +191,7 @@ export async function resolveStructuredOutput<T>(
   session: StructuredSession,
   capture: StructuredOutputCapture<T>,
   schema: TSchema,
-  options: { maxSchemaRetries?: number; signal?: AbortSignal; label?: string },
+  options: { maxSchemaRetries?: number; signal?: AbortSignal; label?: string; model?: string },
   lastText: (messages: unknown[]) => string,
 ): Promise<T> {
   if (capture.called) return capture.value as T;
@@ -203,7 +210,7 @@ export async function resolveStructuredOutput<T>(
       "You did not call the structured_output tool. Call structured_output now as your only action, with the required fields filled in. Do not write a prose answer.",
     );
     if (options.signal?.aborted) throw new Error("Subagent was aborted");
-    throwIfAssistantError(session.messages, options.label);
+    throwIfAssistantError(session.messages, options.label, options.model);
   }
   if (capture.called) return capture.value as T;
 
@@ -216,7 +223,7 @@ export async function resolveStructuredOutput<T>(
   }
 
   // Also preserve terminal errors when no repair attempts were requested.
-  throwIfAssistantError(session.messages, options.label);
+  throwIfAssistantError(session.messages, options.label, options.model);
 
   throw new WorkflowError(
     "Subagent did not produce valid structured_output after repair attempts",
@@ -1583,6 +1590,11 @@ export class WorkflowAgent {
           formatModelSpecWithThinking(canonicalModelSpec(session.model), resolvedThinkingLevel),
         );
       }
+      const activeModelRoute = resolvedModel
+        ? canonicalModelSpec(resolvedModel)
+        : session.model
+          ? canonicalModelSpec(session.model)
+          : modelSpec;
       if (options.signal?.aborted) throw new Error("Subagent was aborted");
       if (options.signal) {
         const onAbort = () => void session.abort();
@@ -1603,7 +1615,7 @@ export class WorkflowAgent {
       // The SDK can report provider failures in a terminal assistant message
       // without rejecting prompt(). Inspect only this turn so restored history
       // cannot turn a genuinely empty response into an old provider failure.
-      throwIfAssistantError(turnMessages, options.label);
+      throwIfAssistantError(turnMessages, options.label, activeModelRoute);
 
       if (options.schema) {
         const result = (await resolveStructuredOutput(
@@ -1614,7 +1626,7 @@ export class WorkflowAgent {
           },
           capture,
           options.schema,
-          options,
+          { ...options, model: activeModelRoute },
           (messages) => this.lastAssistantText(messages),
         )) as AgentRunResult<TSchemaDef>;
         threadTurnSucceeded = true;

@@ -14,7 +14,12 @@ import {
   tokenFigures,
   type WorkflowSnapshot,
 } from "./display.js";
-import { WorkflowError, WorkflowErrorCode } from "./errors.js";
+import {
+  formatInsufficientBalanceDetail,
+  isProviderInsufficientBalance,
+  WorkflowError,
+  WorkflowErrorCode,
+} from "./errors.js";
 import { resumePreview } from "./resume-preview.js";
 import { parseWorkflowScript, type WorkflowResumeMode, type WorkflowRunResult } from "./workflow.js";
 import { WorkflowManager } from "./workflow-manager.js";
@@ -425,6 +430,21 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
           snapshot = recomputeWorkflowSnapshot(snapshot);
           display.complete(snapshot);
           throw new Error("Workflow was aborted");
+        }
+        if (isProviderInsufficientBalance(error)) {
+          const where = error.model ? ` on ${error.model}` : "";
+          const detail = formatInsufficientBalanceDetail({ message: error.message, remedy: error.remedy });
+          throw new WorkflowError(
+            `Workflow paused (insufficient balance${where}): ${detail}. Auto-resume is disabled — top up your provider balance before retrying or resuming.`,
+            error.code,
+            {
+              recoverable: false,
+              agentLabel: error.agentLabel,
+              details: error.details,
+              model: error.model,
+              remedy: error.remedy,
+            },
+          );
         }
         throw error;
       }
