@@ -161,7 +161,7 @@ Pi can manage background runs directly with the `workflow_control` tool instead 
 | Command | Purpose |
 | --- | --- |
 | `/workflows` | Open the interactive run navigator |
-| `/workflows run <prompt>` | Arm workflow mode for a prompt even when keyword triggering is off |
+| `/workflows run [off\|high\|ultra] <prompt>` | Arm workflow mode for a prompt even when keyword triggering is off; the optional effort applies only to this run |
 | `/workflows status <id>` | Watch a run and print its result when complete |
 | `/workflows pause\|resume\|stop\|rm <id>` | Control a run |
 | `/workflows save <name>` | Save the latest script as a reusable command |
@@ -171,6 +171,8 @@ Pi can manage background runs directly with the `workflow_control` tool instead 
 | `/workflows-models` | Map model tiers and thinking levels |
 | `/ultracode [off]` | Toggle exhaustive automatic workflows |
 | `/effort off\|high\|ultra` | Set the standing orchestration effort |
+
+`/workflows run` accepts an optional `off`, `high`, or `ultra` immediately after `run`, overriding the standing effort for that invocation only. It does not change `/effort`; `off` suppresses a standing directive.
 
 In the terminal navigator: `↑/↓` select · `PgUp/PgDn` page · `Home/End` jump · `/` filter runs by name, ID, or status and saved workflows by name or description · `enter/→` open · `esc/←` back. Filter text updates the visible list immediately; `enter` commits the draft filter. In filter-edit mode, `esc` cancels the draft and keeps the committed query; in browse mode, `esc` first clears an existing filter without closing the navigator, and only a second `esc` with no filter backs/closes normally. On a run, `p` pauses (press `p` again to confirm), `x` stops (press `x` again to confirm), `r` restarts, and `s` saves; these lifecycle controls remain bound to the run while viewing its phases, agents, or detail. On a saved workflow (including its detail view), `r` renames and `x` deletes (press `x` again to confirm). Rename `enter` commits and `esc` cancels; names cannot contain whitespace, controls, or path separators. `q` quits.
 
