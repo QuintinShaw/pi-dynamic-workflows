@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import type { AgentRunOptions, AgentUsage } from "../src/agent.js";
 import type { AgentDefinition } from "../src/agent-registry.js";
 import { WorkflowError, WorkflowErrorCode } from "../src/errors.js";
@@ -4100,6 +4101,24 @@ test("runtime guard neuters computed-access bypasses the parse regex misses", as
   assert.match(r2.result.err ?? "", /unavailable|resume/i, 'Date["now"]() should throw at runtime');
   const r3 = await probe("(() => { const D = Date; return new D(); })()");
   assert.match(r3.result.err ?? "", /unavailable|resume/i, "aliased no-arg Date should throw at runtime");
+});
+
+test("determinism guards preserve frozen realm intrinsics", async (t) => {
+  const createContext = vm.createContext;
+  t.mock.method(vm, "createContext", (...args: Parameters<typeof createContext>) => {
+    const context = createContext(...args);
+    vm.runInContext("Object.freeze(Math); Object.freeze(Date)", context);
+    return context;
+  });
+  const { result } = await probe(`(() => {
+    for (const call of [() => globalThis.Math["random"](), () => globalThis.Date["now"]()]) {
+      try { call(); return "unguarded"; }
+      catch (e) { if (!String(e).includes("unavailable")) throw e; }
+    }
+    return [Math.max(1, 2), Math.PI, new Date(Date.UTC(2000, 0, 1)).toISOString()];
+  })()`);
+  assert.equal(result.err, null);
+  assert.deepEqual(Array.from(result.val as unknown[]), [2, Math.PI, "2000-01-01T00:00:00.000Z"]);
 });
 
 test("runtime determinism: new Date(arg) and Math.max still work", async () => {

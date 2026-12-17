@@ -168,6 +168,24 @@ test("historical assistant errors do not leak into an empty current turn or sche
     }
   }));
 
+test("an independently aborted child preserves the reason and skips retries", () =>
+  withFauxSession(async ({ cwd, model, modelRuntime, setResponses, fauxAssistantMessage }) => {
+    setResponses([fauxAssistantMessage("partial", { stopReason: "aborted", errorMessage: "cancelled upstream" })]);
+    const manager = new WorkflowManager({
+      cwd,
+      agent: new WorkflowAgent({ cwd, session: { model: model as never, modelRuntime } }),
+    });
+    manager.on("error", () => {});
+    const { runId, promise } = manager.startInBackground(
+      `export const meta = { name: 'cancel', description: 'cancel child' }; await agent('task', { retries: 2 }); return "finished";`,
+    );
+    await promise;
+    const persisted = manager.getPersistence().load(runId);
+    assert.equal(persisted?.agents[0]?.errorCode, WorkflowErrorCode.AGENT_ABORTED);
+    assert.ok(persisted?.logs.some((line) => line.includes("cancelled upstream")));
+    assert.ok(!persisted?.logs.some((line) => /; retrying|AGENT_EMPTY_OUTPUT|attempt [23]\/3/.test(line)));
+  }));
+
 test("the manager persists the original upstream error in the run log", () =>
   withFauxSession(async ({ cwd, model, modelRuntime, setResponses, fauxAssistantMessage }) => {
     setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: UPSTREAM_ERROR_MSG })]);

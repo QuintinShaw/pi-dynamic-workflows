@@ -686,9 +686,8 @@ test("WorkflowAgent degrades to in-memory when the session directory can't be cr
   const fakeHome = join(dir, "home");
   try {
     withFakeHome(fakeHome, () => {
-      // Pre-occupy the sessions directory with a plain file so the SDK's
-      // mkdirSync(recursive) inside SessionManager.create() throws ENOTDIR —
-      // simulating a permissions/disk-full failure at session-creation time.
+      // Pre-occupy the sessions directory with a plain file so directory
+      // creation fails regardless of when the SDK attempts it.
       const sessionsPath = join(fakeHome, ".pi", "agent", "sessions");
       mkdirSync(dirname(sessionsPath), { recursive: true });
       writeFileSync(sessionsPath, "not a directory");

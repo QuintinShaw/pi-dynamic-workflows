@@ -1,6 +1,6 @@
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import { BUILTIN_WORKFLOW_NAMES, resolveWorkflowInvocation } from "./builtin-workflows.js";
 import { MAX_AGENTS_PER_RUN } from "./config.js";
 import {
@@ -15,6 +15,7 @@ import {
   type WorkflowSnapshot,
 } from "./display.js";
 import { WorkflowError, WorkflowErrorCode } from "./errors.js";
+import { resumePreview } from "./resume-preview.js";
 import { parseWorkflowScript, type WorkflowResumeMode, type WorkflowRunResult } from "./workflow.js";
 import { WorkflowManager } from "./workflow-manager.js";
 import { createWorkflowStorage, type WorkflowStorage } from "./workflow-saved.js";
@@ -28,12 +29,23 @@ export const WORKFLOW_GATE_GUIDELINE =
  * What a codemode script receives when it calls the workflow tool (see the
  * outputSchema spread below): started/resumed runs deliver their result back
  * into the conversation later; only a synchronous (background: false) call
- * resolves with `result` present.
+ * can include `result` and the run's aggregate `tokenUsage`.
  */
 const workflowOutputSchema = Type.Object({
   runId: Type.String(),
   status: Type.Union([Type.Literal("started"), Type.Literal("resumed"), Type.Literal("completed")]),
   result: Type.Optional(Type.Unknown()),
+  tokenUsage: Type.Optional(
+    Type.Object({
+      input: Type.Number(),
+      output: Type.Number(),
+      cacheRead: Type.Optional(Type.Number()),
+      cacheWrite: Type.Optional(Type.Number()),
+      total: Type.Number(),
+      cost: Type.Number(),
+      estimated: Type.Optional(Type.Boolean({ description: "True when any figures come from a character heuristic." })),
+    }),
+  ),
 });
 
 /**
@@ -276,14 +288,17 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
       }
       if (params.resumeFromRunId) {
         const runId = params.resumeFromRunId;
-        const resumed = await manager.resume(runId, {
+        const resumeOptions = {
           script,
           args: params.args,
           // Explicit raise only — resume keeps the start-time cap unless the
           // caller passes a higher maxAgents (see WorkflowManager.resume, #146).
           maxAgents: params.maxAgents,
           resumeMode: params.resumeMode,
-        });
+        };
+        const estimate = resumePreview(manager.getPersistence?.().load(runId) ?? undefined, resumeOptions);
+        if (estimate) onUpdate?.({ content: [{ type: "text", text: estimate }], details: { runId } });
+        const resumed = await manager.resume(runId, resumeOptions);
         if (!resumed) {
           throw new Error(resumeFailureText(manager, runId, params.maxAgents));
         }
@@ -296,7 +311,12 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
                 // resumeMode falls back to the run's persisted mode (see
                 // WorkflowManager.resume), so params.resumeMode alone can
                 // misdescribe what the resumed run will actually do.
-                text: resumedText(parsed.meta.name, runId, manager.getRun(runId)?.resumeMode ?? params.resumeMode),
+                text: [
+                  resumedText(parsed.meta.name, runId, manager.getRun(runId)?.resumeMode ?? params.resumeMode),
+                  estimate,
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
               },
             ],
             details: { runId, background: true, resumedFrom: runId },
@@ -431,12 +451,15 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
       const formattedResult =
         result.result !== undefined ? `\n\`\`\`json\n${JSON.stringify(result.result, null, 2)}\n\`\`\`` : "";
 
+      const warningInfo = result.warnings?.length ? `\n\n${result.warnings.join("\n\n")}` : "";
+      const tokenUsage: Static<typeof workflowOutputSchema>["tokenUsage"] = result.tokenUsage;
+
       return withStructuredContent(
         {
           content: [
             {
               type: "text",
-              text: `Workflow **${result.meta.name}** completed with **${result.agentCount}** agent(s).${tokenInfo}\n\n## Result${formattedResult}\n\n${reviseHint(result.runId)}`,
+              text: `Workflow **${result.meta.name}** completed with **${result.agentCount}** agent(s).${tokenInfo}\n\n## Result${formattedResult}${warningInfo}\n\n${reviseHint(result.runId)}`,
             },
           ],
           details: {
@@ -445,6 +468,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
             phases: result.phases,
             logs: result.logs,
             result: result.result,
+            warnings: result.warnings,
             durationMs: result.durationMs,
             tokenUsage: result.tokenUsage,
             runId: result.runId,
@@ -454,6 +478,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
           runId: result.runId,
           status: "completed",
           ...(result.result === undefined ? {} : { result: result.result }),
+          ...(tokenUsage === undefined ? {} : { tokenUsage }),
         },
       );
     },
@@ -461,9 +486,12 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
       return new Text(theme.fg("toolTitle", theme.bold("workflow")), 0, 0);
     },
     renderResult(result, { isPartial }, theme) {
-      const snapshot = result.details as WorkflowSnapshot | undefined;
+      const snapshot = result.details as (WorkflowSnapshot & { warnings?: string[] }) | undefined;
       if (snapshot?.name) {
-        return new Text(renderWorkflowText(snapshot, !isPartial), 0, 0);
+        // Completion diagnostics (e.g. every agent's error in an all-failed fleet)
+        // exist only on the finished result; the agent tree alone shows just a count.
+        const warnings = !isPartial && snapshot.warnings?.length ? `\n\n${snapshot.warnings.join("\n\n")}` : "";
+        return new Text(`${renderWorkflowText(snapshot, !isPartial)}${warnings}`, 0, 0);
       }
       // Fallback: strip markdown syntax so the TUI doesn't display raw asterisks/hashes.
       // The `content` field is for the LLM (where markdown is preserved), but the TUI
@@ -524,7 +552,7 @@ export function backgroundStartedText(name: string, runId: string): string {
  */
 export function reviseHint(runId: string | undefined): string {
   if (!runId) return "";
-  return `To revise without re-running everything: re-call workflow with resumeFromRunId="${runId}" and an edited script — unchanged agent() calls replay from cache, only edited/new ones re-run. For a run paused inside a fan-out, add resumeMode="replay-completed" to also replay completed fan-out siblings across the never-completed gap.`;
+  return `To revise without re-running everything: re-call workflow with resumeFromRunId="${runId}" and an edited script — the unchanged completed prefix replays from cache. The first changed or unfinished call and its suffix run again by default. For a run paused inside a fan-out, add resumeMode="replay-completed" to also replay completed fan-out siblings across the never-completed gap.`;
 }
 
 /**
@@ -615,9 +643,4 @@ function normalizeWorkflowScript(script: string): string {
   const fence = text.match(/^```(?:js|javascript)?\s*\n([\s\S]*?)\n```$/i);
   if (fence) text = fence[1].trim();
   return text;
-}
-
-function _isAbortError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return /\babort(?:ed)?\b/i.test(error.message);
 }

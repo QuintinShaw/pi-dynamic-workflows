@@ -52,7 +52,12 @@ import { createWorktree, removeWorktree, type Worktree } from "./worktree.js";
  * genuinely concurrent fan-out siblings — the distinction replay-completed
  * gap-shadowing relies on.
  */
-const fanoutScope = new AsyncLocalStorage<{ cancelled: boolean; dispatchOpen: boolean; frame: string }>();
+const fanoutScope = new AsyncLocalStorage<{
+  cancelled: boolean;
+  dispatchOpen: boolean;
+  frame: string;
+  firstAgent?: string;
+}>();
 const workflowNestingScope = new AsyncLocalStorage<number>();
 
 export interface WorkflowMetaPhase {
@@ -74,6 +79,8 @@ export type WorkflowResumeMode = "prefix" | "replay-completed";
 
 /** One cached agent/checkpoint result, keyed by its deterministic workflow call identity. */
 export interface JournalEntry {
+  /** Set by the manager for persisted agent results; never part of the replay key. */
+  agentId?: number;
   index: number;
   /**
    * The runId of the frame (top-level run, or a nested workflow()'s own run)
@@ -404,6 +411,11 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
     model?: string;
     /** True when this event is a journal replay, not a new child launch. */
     replayed?: boolean;
+    replayedAgentId?: number;
+    dispatchGroup?: string;
+    /** Replay eligibility at dispatch, for preview only. */
+    callHash?: string;
+    replayBarrier?: boolean;
   }) => void;
   /** Called immediately after a child SessionManager is created. */
   onAgentSession?: (event: { callId: string; sessionId: string; sessionFile?: string }) => void;
@@ -482,6 +494,8 @@ export interface WorkflowRunResult<T = unknown> {
   agentCount: number;
   durationMs: number;
   runId?: string;
+  /** Completion diagnostics the caller should show alongside the result (e.g. an all-failed fleet). */
+  warnings?: string[];
   tokenUsage?: {
     input: number;
     output: number;
@@ -625,7 +639,7 @@ interface RuntimeState {
 
 type AnyNode = Node & { [key: string]: any; start: number; end: number };
 
-// Parse-time author hint (fast feedback). The real enforcement is DETERMINISM_PRELUDE.
+// Parse-time author hint (fast feedback). The real enforcement is DETERMINISM_GLOBALS.
 const DETERMINISM_BLOCKLIST = /\bDate\s*\.\s*now\b|\bMath\s*\.\s*random\b|\bnew\s+Date\s*\(\s*\)/;
 
 /**
@@ -664,24 +678,28 @@ function readLocalFileRuntimeGlobal(filePath: string, options: { maxBytes?: numb
  * script could bypass this. The guard is best-effort against ACCIDENTAL
  * nondeterminism from trusted (user / guided-LLM) scripts, not a security wall.
  */
-const DETERMINISM_PRELUDE = [
-  '"use strict";',
-  'Math.random = () => { throw new Error("Math.random() is unavailable in a workflow (it breaks resume); pass randomness via args or vary by index"); };',
-  "{",
-  "  const RealDate = Date;",
-  '  const fail = (w) => { throw new Error(w + " is unavailable in a workflow (it breaks resume); pass a timestamp via args"); };',
-  "  const SafeDate = function (...a) {",
-  '    if (!new.target) fail("Date()");',
-  '    if (a.length === 0) fail("new Date()");',
-  "    return Reflect.construct(RealDate, a, SafeDate);",
-  "  };",
-  "  SafeDate.UTC = RealDate.UTC;",
-  "  SafeDate.parse = RealDate.parse;",
-  '  SafeDate.now = () => fail("Date.now()");',
-  "  SafeDate.prototype = RealDate.prototype;",
-  "  globalThis.Date = SafeDate;",
-  "}",
-].join("\n");
+const DETERMINISM_GLOBALS = new vm.Script(`
+  (() => {
+    "use strict";
+    const descriptors = Object.getOwnPropertyDescriptors(Math);
+    descriptors.random.value = () => {
+      throw new Error("Math.random() is unavailable in a workflow (it breaks resume); pass randomness via args or vary by index");
+    };
+    const safeMath = Object.create(Object.getPrototypeOf(Math), descriptors);
+    const RealDate = Date;
+    const fail = (w) => { throw new Error(w + " is unavailable in a workflow (it breaks resume); pass a timestamp via args"); };
+    const SafeDate = function (...a) {
+      if (!new.target) fail("Date()");
+      if (a.length === 0) fail("new Date()");
+      return Reflect.construct(RealDate, a, SafeDate);
+    };
+    SafeDate.UTC = RealDate.UTC;
+    SafeDate.parse = RealDate.parse;
+    SafeDate.now = () => fail("Date.now()");
+    SafeDate.prototype = RealDate.prototype;
+    return { Math: safeMath, Date: SafeDate };
+  })()
+`);
 
 export async function runWorkflow<T = unknown>(
   script: string,
@@ -1187,6 +1205,10 @@ export async function runWorkflow<T = unknown>(
     // run AND per nested run, see `${runId}-nested${++shared.nestedCallSeq}`
     // below) with callIndex makes the key unique across the whole store.
     const deltaKey = `${runId}:${callIndex}`;
+    // Record the same synchronous dispatch window used for replay decisions.
+    // The preview never drives cache eligibility.
+    if (replayGen) replayGen.firstAgent ??= deltaKey;
+    const dispatchGroup = replayGen?.firstAgent;
 
     // Reserve the agent slot synchronously (no await between this and the
     // capacity check) so a parallel() fan-out can't all observe the same
@@ -1213,6 +1235,8 @@ export async function runWorkflow<T = unknown>(
     // callIndex-0 can never accidentally replay the parent's callIndex-0
     // entry, or vice versa (see JournalEntry.runId).
     if (agentOptions.thread) shared.resumeBarrierReached = true;
+    // Capture before limiter admission: a later parallel thread may set the barrier.
+    const replayBarrier = shared.resumeBarrierReached;
     const cached = agentOptions.thread ? undefined : options.resumeJournal?.get(deltaKey);
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
@@ -1231,6 +1255,10 @@ export async function runWorkflow<T = unknown>(
         prompt,
         model: replayModel,
         replayed: true,
+        replayedAgentId: cached.agentId,
+        dispatchGroup,
+        callHash,
+        replayBarrier,
       });
       options.onAgentEnd?.({
         id: deltaKey,
@@ -1331,7 +1359,16 @@ export async function runWorkflow<T = unknown>(
         if (shared.agentCallbacksClosed) {
           throw new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, { recoverable: true });
         }
-        options.onAgentStart?.({ id: deltaKey, label, phase: assignedPhase, prompt, model: displayModel });
+        options.onAgentStart?.({
+          id: deltaKey,
+          label,
+          phase: assignedPhase,
+          prompt,
+          model: displayModel,
+          dispatchGroup,
+          callHash,
+          replayBarrier,
+        });
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           const attemptUsage = usageTracker.startAttempt();
           const finalizeAttemptUsage = () => attemptUsage.commitTerminalUsage();
@@ -1515,7 +1552,9 @@ export async function runWorkflow<T = unknown>(
             // result this attempt's writes should be attributed to.
             store.discardDelta(deltaKey);
 
-            if (workflowError.recoverable && attempt < maxAttempts) {
+            // A cancelled child can yield null to its caller, but must not be restarted.
+            const cancelled = workflowError.code === WorkflowErrorCode.AGENT_ABORTED;
+            if (workflowError.recoverable && !cancelled && attempt < maxAttempts) {
               log(
                 `agent "${label}" attempt ${attempt}/${maxAttempts} failed: ${workflowError.code} ${workflowError.message}; retrying`,
               );
@@ -1567,6 +1606,10 @@ export async function runWorkflow<T = unknown>(
             });
 
             if (workflowError.recoverable) {
+              if (cancelled) {
+                log(`agent "${label}" cancelled: ${workflowError.code} ${workflowError.message}`);
+                return null;
+              }
               log(
                 `agent "${label}" exhausted ${maxAttempts} attempt${maxAttempts === 1 ? "" : "s"}: ${workflowError.code} ${workflowError.message}`,
               );
@@ -2208,21 +2251,17 @@ export async function runWorkflow<T = unknown>(
   const { globals: projectGlobals, diagnostics: bindingDiagnostics } =
     WORKFLOW_CAPABILITY_CONTRACT.assembleRuntimeBindings(runtimeImplementations);
   for (const diagnostic of bindingDiagnostics) logger.warn(diagnostic.message);
-  const context = vm.createContext({
-    ...projectGlobals,
-    // Object/Array/JSON/Math/Date/Promise/Set/Map/etc. come from the vm realm
-    // itself — we deliberately do NOT inject host built-ins, whose .constructor
-    // would be the host Function (a determinism-guard bypass). Math/Date are
-    // neutered in-realm by DETERMINISM_PRELUDE below.
-  });
-
-  const wrapped = `${DETERMINISM_PRELUDE}\n(async () => {\n${body}\n})()`;
+  const context = vm.createContext({ ...projectGlobals });
+  const wrapped = `"use strict";\n(async () => {\n${body}\n})()`;
   let runSucceeded = false;
   // The returned object is captured so the finally can refresh its tokenUsage
   // AFTER the drain — agents settling during the drain commit usage last, and
   // the result payload must reflect the true final total (audit2 #5).
   let successResult: WorkflowRunResult<T> | undefined;
   try {
+    // Build the guards in this realm, then bind them via its context object.
+    // Pi-Bolt freezes the realm's intrinsic Math and Date globals.
+    Object.assign(context, DETERMINISM_GLOBALS.runInContext(context));
     const result = await new vm.Script(wrapped, { filename: `${meta.name || "workflow"}.js` }).runInContext(context);
     // Even a script-level catch must not convert an accepted durable pause to
     // completion. External cancellation retains priority over suspension.

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AssistantMessage, Model, TextContent } from "@earendil-works/pi-ai";
 import * as localSdk from "@earendil-works/pi-coding-agent";
@@ -23,6 +23,7 @@ import { Check, Convert } from "typebox/value";
 import { type AgentHistoryEntry, compactAgentHistory } from "./agent-history.js";
 import { type AgentUsage, agentUsageEquals, createEmptyAgentUsage, sumAgentUsage } from "./agent-usage.js";
 import { pinChildCacheRetention } from "./child-cache-retention.js";
+import { resolveBuiltinWebFallbacks } from "./web-tools.js";
 
 export type { AgentUsage } from "./agent-usage.js";
 
@@ -151,6 +152,12 @@ export function throwIfProviderLimit(messages: unknown[], label?: string): void 
 function throwIfAssistantError(messages: unknown[], label?: string): void {
   throwIfProviderLimit(messages, label);
   const err = lastAssistantError(messages);
+  if (err?.stopReason === "aborted") {
+    throw new WorkflowError(err.errorMessage || "Subagent session was aborted", WorkflowErrorCode.AGENT_ABORTED, {
+      recoverable: true,
+      agentLabel: label,
+    });
+  }
   if (err?.stopReason !== "error") return;
   throw new WorkflowError(
     err.errorMessage || "Provider ended the assistant turn with an error",
@@ -195,6 +202,7 @@ export async function resolveStructuredOutput<T>(
     await session.prompt(
       "You did not call the structured_output tool. Call structured_output now as your only action, with the required fields filled in. Do not write a prose answer.",
     );
+    if (options.signal?.aborted) throw new Error("Subagent was aborted");
     throwIfAssistantError(session.messages, options.label);
   }
   if (capture.called) return capture.value as T;
@@ -1087,13 +1095,10 @@ export class WorkflowAgent {
    * standard sessions dir, keyed by the runner's project cwd — never a
    * per-call worktree cwd) when persistAgentSessions is on; in-memory otherwise.
    *
-   * SessionManager.create() only creates the session directory — the SDK writes
-   * the session file lazily (synchronous fs calls, uncaught) on the first
-   * assistant message, deep inside session.prompt(). A failure there would
-   * otherwise throw mid-run and abort this subagent. Probe writability up front
-   * so any create/write failure (permissions, disk full) degrades this single
-   * agent to an in-memory session instead — the run continues, just without a
-   * persisted transcript.
+   * The SDK writes the session file on the first assistant message, and newer
+   * versions also defer creating its directory until that write. Create the
+   * directory and probe writability up front so filesystem errors fall back
+   * to an in-memory session before prompting the agent.
    */
   private createSessionManager(thread?: string, cwd?: string): SessionManager {
     if (thread) {
@@ -1130,8 +1135,9 @@ export class WorkflowAgent {
         if (this.parentSessionFile) {
           manager.newSession({ parentSession: this.parentSessionFile });
         }
-        this.assertSessionDirWritable(manager.getSessionDir());
-        warnPersistSecretsOnce(manager.getSessionDir());
+        const sessionDir = manager.getSessionDir();
+        this.assertSessionDirWritable(sessionDir);
+        warnPersistSecretsOnce(sessionDir);
       } catch (error) {
         console.warn(
           `[workflow] persistAgentSessions: could not persist this agent's session (${
@@ -1144,8 +1150,9 @@ export class WorkflowAgent {
     return manager;
   }
 
-  /** Best-effort write probe: throws if the session directory isn't actually writable. */
+  /** Ensure the session directory exists and can be written to. */
   private assertSessionDirWritable(dir: string): void {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     const probePath = join(dir, `.write-probe-${randomUUID()}`);
     writeFileSync(probePath, "");
     unlinkSync(probePath);
@@ -1398,6 +1405,15 @@ export class WorkflowAgent {
       const resourceLoader =
         this.sessionOptions.resourceLoader ??
         (await this.getSharedResourceLoader(agentDir, runCwd, childCodemode ? permitsChildTool : undefined));
+      // SDK customTools normally override extension tools. Built-in research
+      // defaults are fallbacks instead, so an explicitly loaded child search
+      // extension keeps its handler and its normal SDK policy/hook pipeline.
+      const extensionToolNames = new Set(
+        resourceLoader
+          .getExtensions()
+          .extensions.flatMap((extension) => [...extension.tools.values()].map(({ definition }) => definition.name)),
+      );
+      const resolvedCustomTools = resolveBuiltinWebFallbacks(customTools, extensionToolNames);
       if (childCodemode) {
         for (const extension of resourceLoader.getExtensions().extensions) {
           for (const { definition } of extension.tools.values()) {
@@ -1414,7 +1430,7 @@ export class WorkflowAgent {
         // would fall back to the first available model (e.g. openai-codex) which may
         // not have valid auth, causing silent empty responses.
         settingsManager: sessionDependencies.SettingsManager.create(runCwd, agentDir),
-        customTools,
+        customTools: resolvedCustomTools,
         // Shared per-run loader with opt-in provider middleware (#109) — see
         // getSharedResourceLoader. An injected resourceLoader (tests / embedders)
         // wins and skips the shared build entirely; the ...this.sessionOptions
