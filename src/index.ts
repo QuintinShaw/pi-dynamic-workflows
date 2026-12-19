@@ -41,9 +41,17 @@ export {
   registerEffortCommand,
 } from "./effort-command.js";
 export {
+  classifyProviderLimit,
+  extractProviderErrorMessage,
+  extractTopUpRemedy,
+  formatInsufficientBalanceDetail,
   isAbortError,
+  isProviderInsufficientBalance,
+  isProviderPauseError,
+  isProviderUsageLimit,
   isTimeoutError,
   isWorkflowError,
+  type ProviderLimitClassification,
   WorkflowError,
   WorkflowErrorCode,
   wrapError,

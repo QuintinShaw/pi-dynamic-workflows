@@ -1133,3 +1133,41 @@ test("a live pause sanitizes a corrupt disk counter (#207)", () => {
   assert.ok(clock.pendingDelays().every((d) => Number.isFinite(d)));
   scheduler.dispose();
 });
+
+test("insufficient_balance pause: never arms auto-resume live or on cold start", async () => {
+  const manager = new FakeManager();
+  manager.persistence.seed(
+    makeRun({
+      runId: "run-balance-cold",
+      status: "paused",
+      pauseReason: "insufficient_balance",
+      updatedAt: new Date(0).toISOString(),
+    }),
+  );
+  manager.persistence.seed(makeRun({ runId: "run-balance-live", status: "running" }));
+  const clock = createFakeClock();
+  const scheduler = new UsageLimitScheduler(manager, {
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    ...TUNABLES,
+  });
+
+  assert.equal(clock.pendingCount(), 0, "cold start never arms a balance-paused run");
+  assert.equal(scheduler.hasArmedTimer("run-balance-cold"), false);
+  assert.equal(manager.persistence.get("run-balance-cold")?.autoResumeAttempts, undefined);
+
+  manager.emit("paused", {
+    runId: "run-balance-live",
+    reason: "insufficient_balance",
+    model: "opencode-go/qwen3.7-plus",
+    remedy: "Top up at https://opencode.ai/console/billing?credits=1",
+  });
+  await flush();
+
+  assert.equal(clock.pendingCount(), 0, "live insufficient_balance pause arms no timer");
+  assert.equal(scheduler.hasArmedTimer("run-balance-live"), false);
+  assert.equal(scheduler.getAttemptCount("run-balance-live"), undefined);
+  assert.equal(manager.persistence.get("run-balance-live")?.autoResumeAttempts, undefined);
+  scheduler.dispose();
+});

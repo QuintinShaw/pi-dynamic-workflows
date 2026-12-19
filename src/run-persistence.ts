@@ -137,7 +137,7 @@ export interface PersistedRunState {
    * runs; absent on running/paused/completed and on legacy records.
    */
   errorCode?: WorkflowErrorCode;
-  /** Why a paused run is paused (e.g. "usage_limit" when a provider quota was hit). */
+  /** Why a paused run is paused (e.g. "usage_limit", "insufficient_balance", or "workflow_checkpoint"). */
   pauseReason?: string;
   /** Provider reset hint for a usage-limit pause, e.g. "Resets in ~3h" (verbatim). */
   resetHint?: string;
