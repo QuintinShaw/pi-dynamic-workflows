@@ -6,6 +6,15 @@ import { EventEmitter } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 import type { ModelRegistry, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { WorkflowAgent } from "./agent.js";
+import {
+  AGENT_FAILURE_MAX_RETRIES,
+  agentFailureRetryDelayMs,
+  isRetryableConnectionFailurePause,
+  type PersistedAgentFailure,
+  sanitizePersistedAgentFailures,
+  upsertAgentFailure,
+  WorkflowAgentFailureSuspensionError,
+} from "./agent-failure.js";
 import { type AgentUsage, createEmptyAgentUsage, sumAgentUsage } from "./agent-usage.js";
 import { MAX_AGENTS_PER_RUN } from "./config.js";
 import {
@@ -28,6 +37,7 @@ import {
   type RunLease,
   type RunPersistence,
   type RunStatus,
+  sanitizeAgentFailureRetryAt,
   sanitizeAutoResumeAttempts,
   sanitizeResumeMode,
   settleInterruptedPersistedAgents,
@@ -146,6 +156,14 @@ export interface ManagedRun {
    * Undefined means "prefix" (default).
    */
   resumeMode?: WorkflowResumeMode;
+  /** Unresolved logical-call failures persisted for retry. */
+  agentFailures?: PersistedAgentFailure[];
+  /** Connection retries consumed in this failure pause cycle. */
+  agentFailureRetryAttempts?: number;
+  /** Next auto-retry timestamp (ISO). */
+  agentFailureRetryAt?: string;
+  /** This execution was dispatched by automatic connection retry (counts only if it pauses). */
+  autoAgentFailureRetry?: boolean;
   /**
    * A user-requested lifecycle transition that aborted this exact execution.
    *
@@ -267,6 +285,10 @@ export interface ExecOptions {
    * WorkflowRunOptions.resumeJournal in workflow.ts.
    */
   resumeJournal?: Map<string, JournalEntry>;
+  /** Resume: unresolved failed calls to retry. */
+  retryFailedAgents?: PersistedAgentFailure[];
+  /** Reuse other completed journal entries around failed calls. */
+  reuseCompletedOnRetry?: boolean;
   /** Durable checkpoint response being replayed by this execution. */
   resumeCheckpoint?: WorkflowCheckpoint;
   /**
@@ -357,6 +379,8 @@ export interface WorkflowResumeOptions {
    * ExecOptions.drainAbortGraceMs — not persisted.
    */
   drainAbortGraceMs?: number;
+  /** Internal: connection-failure automatic retry (resets no manual cycle). */
+  autoAgentFailure?: boolean;
 }
 
 export interface WorkflowManagerOptions {
@@ -374,6 +398,8 @@ export interface WorkflowManagerOptions {
    * inheritMainModel user setting; default false (legacy routing).
    */
   inheritMainModel?: boolean;
+  /** Global behavior for exhausted agent failures (default true when omitted). */
+  autoResumeAgentFailures?: boolean;
   /**
    * The host Pi session's model registry. When provided, workflow subagents
    * resolve models against the same registry as the main session, including
@@ -437,6 +463,7 @@ export type WorkflowManagerReloadOptions = Pick<
   | "defaultAgentTimeoutMs"
   | "defaultAgentRetries"
   | "defaultTokenBudget"
+  | "autoResumeAgentFailures"
   | "toolsets"
   | "excludeSubagentTools"
   | "providerMiddlewareExtensions"
@@ -522,6 +549,7 @@ export class WorkflowManager extends EventEmitter {
 
   /** Executions by managed run, so pause/resume can wait for settlement before overlapping. */
   private readonly executions = new WeakMap<ManagedRun, Promise<WorkflowRunResult>>();
+  private readonly attemptedAgentFailures = new WeakMap<ManagedRun, Set<string>>();
   private persistence: RunPersistence;
   private cwd: string;
   private concurrency: number;
@@ -543,6 +571,7 @@ export class WorkflowManager extends EventEmitter {
   private providerMiddlewareExtensions?: string[];
   private persistAgentSessions: boolean;
   private inheritMainModel: boolean;
+  private autoResumeAgentFailures: boolean;
 
   constructor(options: WorkflowManagerOptions = {}) {
     super();
@@ -562,6 +591,7 @@ export class WorkflowManager extends EventEmitter {
     this.providerMiddlewareExtensions = options.providerMiddlewareExtensions;
     this.persistAgentSessions = options.persistAgentSessions ?? false;
     this.inheritMainModel = options.inheritMainModel ?? false;
+    this.autoResumeAgentFailures = options.autoResumeAgentFailures ?? true;
     this.maxTerminalRunsInMemory = options.maxTerminalRunsInMemory ?? DEFAULT_MAX_TERMINAL_RUNS_IN_MEMORY;
     this.persistence = createRunPersistence(this.cwd);
     this.recoverStaleRuns();
@@ -589,6 +619,17 @@ export class WorkflowManager extends EventEmitter {
   /** Project cwd this manager was constructed for (persistence + agent tools). */
   getCwd(): string {
     return this.cwd;
+  }
+
+  /** Global runtime switch for agent-failure checkpoints (default true). */
+  getAutoResumeAgentFailures(): boolean {
+    return this.autoResumeAgentFailures;
+  }
+
+  setAutoResumeAgentFailures(enabled: boolean): void {
+    if (this.autoResumeAgentFailures === enabled) return;
+    this.autoResumeAgentFailures = enabled;
+    this.emit("settings-changed", { autoResumeAgentFailures: enabled });
   }
 
   /**
@@ -700,6 +741,9 @@ export class WorkflowManager extends EventEmitter {
     this.providerMiddlewareExtensions = options.providerMiddlewareExtensions;
     this.persistAgentSessions = options.persistAgentSessions ?? false;
     this.inheritMainModel = options.inheritMainModel ?? false;
+    if (typeof options.autoResumeAgentFailures === "boolean") {
+      this.setAutoResumeAgentFailures(options.autoResumeAgentFailures);
+    }
   }
 
   /** Set the session's main model (provider/id). Used to auto-tier explore agents. */
@@ -982,6 +1026,7 @@ export class WorkflowManager extends EventEmitter {
     // Own this listener for exactly this executeRun() invocation: a reused host
     // signal must not retain a settled manager/run closure or abort it later.
     const replayedRows = new Set<number>();
+    this.attemptedAgentFailures.set(managed, new Set());
     let dispatchOrder = managed.snapshot.agents.reduce(
       (max, row) => (Number.isSafeInteger(row.dispatchOrder) ? Math.max(max, row.dispatchOrder ?? 0) : max),
       0,
@@ -1031,6 +1076,9 @@ export class WorkflowManager extends EventEmitter {
         confirm,
         loadSavedWorkflow: this.loadSavedWorkflow,
         resumeJournal,
+        retryFailedAgents: managed.agentFailures,
+        reuseCompletedOnRetry: exec.reuseCompletedOnRetry === true && (managed.agentFailures?.length ?? 0) > 0,
+        autoResumeAgentFailures: this.autoResumeAgentFailures,
         resumeFromRunId: resumeJournal ? managed.runId : undefined,
         resumeMode,
         resumeCheckpoint,
@@ -1061,6 +1109,11 @@ export class WorkflowManager extends EventEmitter {
           // re-base audit2 #4 fixes).
           managed.phaseBudgets = { ...managed.phaseBudgets, ...budgets };
         },
+        onAgentFailure: (failure) => {
+          this.attemptedAgentFailures.get(managed)?.add(failure.callId);
+          managed.agentFailures = upsertAgentFailure(managed.agentFailures ?? [], failure);
+          if (this.isCurrent(managed)) this.persistRun(managed);
+        },
         onAgentJournal: (entry) => {
           // Append (crash-safe-ish): keep the latest entry per (runId, index)
           // pair, then persist. Matching on index ALONE would let a nested
@@ -1076,6 +1129,14 @@ export class WorkflowManager extends EventEmitter {
           );
           const owner = managed.agentsById.get(`${entry.runId ?? managed.runId}:${entry.index}`);
           managed.journal.push(owner ? { ...entry, agentId: owner.id } : entry);
+          const resolvedCallId = `${entry.runId ?? managed.runId}:${entry.index}`;
+          if (managed.agentFailures?.some((failure) => failure.callId === resolvedCallId)) {
+            managed.agentFailures = managed.agentFailures.filter((failure) => failure.callId !== resolvedCallId);
+            if (managed.agentFailures.length === 0) {
+              managed.agentFailureRetryAt = undefined;
+              managed.agentFailureRetryAttempts = undefined;
+            }
+          }
           this.schedulePersist(managed);
         },
         onLog: (message) => {
@@ -1278,6 +1339,13 @@ export class WorkflowManager extends EventEmitter {
         },
       });
 
+      // A stop during the terminal drain already committed "aborted" and
+      // released the lease. Do not let the settled script overwrite it with a
+      // late "completed" result.
+      if (managed.status === "aborted") {
+        throw new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, { recoverable: true });
+      }
+
       // Guard against the "empty fleet" footgun: agent() resolves an exhausted
       // recoverable failure (e.g. AGENT_EMPTY_OUTPUT) to null rather than
       // throwing, so a run whose every agent came back null still reaches this
@@ -1331,6 +1399,15 @@ export class WorkflowManager extends EventEmitter {
 
       managed.status = "completed";
       managed.result = result;
+      // A marker for a call that no longer exists in an edited script was not
+      // encountered by this execution; only current partial failures remain.
+      const attemptedFailures = this.attemptedAgentFailures.get(managed);
+      if (managed.agentFailures && attemptedFailures) {
+        managed.agentFailures = managed.agentFailures.filter((failure) => attemptedFailures.has(failure.callId));
+        if (managed.agentFailures.length === 0) managed.agentFailures = undefined;
+      }
+      managed.agentFailureRetryAt = undefined;
+      managed.agentFailureRetryAttempts = undefined;
       // Gated the same way as disk/lease below (see emitLive()): a stale
       // execution's "complete" would otherwise still deliver a result for a
       // run that's been superseded or deleted (e.g. background result
@@ -1363,6 +1440,36 @@ export class WorkflowManager extends EventEmitter {
             runId: managed.runId,
             reason: "workflow_checkpoint",
             checkpoint: managed.checkpoint,
+          });
+        }
+        throw error;
+      }
+
+      if (error instanceof WorkflowAgentFailureSuspensionError && !managed.controller.signal.aborted) {
+        managed.status = "paused";
+        managed.error = undefined;
+        managed.agentFailures = upsertAgentFailure(managed.agentFailures ?? [], {
+          ...error.failure,
+          outcome: "paused",
+        });
+        if (managed.autoAgentFailureRetry) {
+          managed.agentFailureRetryAttempts = (sanitizeAutoResumeAttempts(managed.agentFailureRetryAttempts) ?? 0) + 1;
+        }
+        const retryAttempts = sanitizeAutoResumeAttempts(managed.agentFailureRetryAttempts) ?? 0;
+        const waitsForConnection =
+          this.autoResumeAgentFailures &&
+          retryAttempts < AGENT_FAILURE_MAX_RETRIES &&
+          isRetryableConnectionFailurePause(managed.agentFailures ?? []);
+        managed.agentFailureRetryAt = waitsForConnection
+          ? new Date(Date.now() + agentFailureRetryDelayMs(retryAttempts + 1)).toISOString()
+          : undefined;
+        this.persistRun(managed);
+        if (this.isCurrent(managed)) {
+          this.releaseRunLease(managed);
+          this.emitLive(managed, "paused", {
+            runId: managed.runId,
+            reason: "agent_failure",
+            failure: error.failure,
           });
         }
         throw error;
@@ -1706,7 +1813,7 @@ export class WorkflowManager extends EventEmitter {
       // Resumable states need their journal; completed/aborted states need rich
       // agent details. Persist exactly one full copy of each agent result instead
       // of writing it to both agents[].result and journal[].result.
-      const keepsResumeJournal = managed.status !== "completed" && managed.status !== "aborted";
+      const keepsResumeJournal = managed.status !== "completed" || (managed.agentFailures?.length ?? 0) > 0;
       const journalOwners = new Set(managed.journal.map((entry) => entry.agentId));
       const persistError = terminal && managed.status !== "completed" ? managed.error : undefined;
       this.persistence.save({
@@ -1738,6 +1845,9 @@ export class WorkflowManager extends EventEmitter {
         // The scheduler's backoff counter — must round-trip or restarts reset
         // the give-up cap (#207).
         autoResumeAttempts: managed.autoResumeAttempts,
+        agentFailures: managed.agentFailures?.length ? managed.agentFailures : undefined,
+        agentFailureRetryAttempts: managed.agentFailureRetryAttempts,
+        agentFailureRetryAt: managed.agentFailureRetryAt,
         // The resume-chosen journal replay policy — must round-trip or a cold
         // resume silently falls back to "prefix" and re-spends the gap suffix.
         resumeMode: managed.resumeMode,
@@ -1758,7 +1868,9 @@ export class WorkflowManager extends EventEmitter {
                 "usage_limit"
               : managed.checkpoint
                 ? "workflow_checkpoint"
-                : undefined
+                : (managed.agentFailures?.some((failure) => failure.outcome === "paused") ?? false)
+                  ? "agent_failure"
+                  : undefined
             : undefined,
         resetHint:
           managed.status === "paused" && managed.usageLimitPause ? managed.usageLimitPause.resetHint : undefined,
@@ -1939,13 +2051,13 @@ export class WorkflowManager extends EventEmitter {
    */
   async resume(runId: string, opts?: WorkflowResumeOptions): Promise<boolean> {
     const active = this.runs.get(runId);
-    if (active?.status === "running" || active?.status === "aborted") return false;
+    if (active?.status === "running") return false;
 
     const settlingExecution = active ? this.executions.get(active) : undefined;
     if (settlingExecution) {
       if (!(await waitForPausedExecutionSettlement(settlingExecution))) return false;
       const current = this.runs.get(runId);
-      if (current !== active || current?.status === "aborted") return false;
+      if (current !== active || current?.status === "running") return false;
     }
 
     const persisted = this.persistence.load(runId);
@@ -1967,7 +2079,31 @@ export class WorkflowManager extends EventEmitter {
       );
     }
 
-    if (!persisted?.script || persisted.status === "completed" || persisted.status === "aborted") return false;
+    const persistedFailures = sanitizePersistedAgentFailures(persisted?.agentFailures);
+    const resumableStatus =
+      persisted?.status === "paused" ||
+      persisted?.status === "failed" ||
+      persisted?.status === "aborted" ||
+      (persisted?.status === "completed" && persistedFailures.length > 0);
+    if (!persisted?.script || !resumableStatus) return false;
+    if (opts?.autoAgentFailure) {
+      if (
+        opts.script !== undefined ||
+        opts.args !== undefined ||
+        opts.maxAgents !== undefined ||
+        opts.checkpointId !== undefined ||
+        opts.resumeMode !== undefined ||
+        opts.drainAbortGraceMs !== undefined
+      )
+        return false;
+      if (!this.autoResumeAgentFailures) return false;
+      if (persisted.status !== "paused" || persisted.pauseReason !== "agent_failure") return false;
+      if (!isRetryableConnectionFailurePause(persistedFailures)) return false;
+      if ((sanitizeAutoResumeAttempts(persisted.agentFailureRetryAttempts) ?? 0) >= AGENT_FAILURE_MAX_RETRIES)
+        return false;
+      const retryAt = sanitizeAgentFailureRetryAt(persisted.agentFailureRetryAt);
+      if (!retryAt || Date.parse(retryAt) > Date.now()) return false;
+    }
     const lease = this.persistence.acquireRunLease(runId);
     if (!lease) return false;
     // The pre-lease read is stale the moment it returns: another process could
@@ -1988,6 +2124,8 @@ export class WorkflowManager extends EventEmitter {
     const script = opts?.script ?? persisted.script;
     const args = opts?.args !== undefined ? opts.args : persisted.args;
     const persistedAgents = Array.isArray(persisted.agents) ? persisted.agents : [];
+    const priorRetryAttempts = sanitizeAutoResumeAttempts(persisted.agentFailureRetryAttempts);
+    const agentFailureRetryAttempts = opts?.autoAgentFailure ? priorRetryAttempts : undefined;
 
     // Normalize the persisted total-at-pause once: PersistedRunState.tokenUsage
     // has optional cost/cacheRead/cacheWrite (legacy runs may lack them), but
@@ -2160,9 +2298,11 @@ export class WorkflowManager extends EventEmitter {
       sessionId: persisted.sessionId ?? this.sessionId,
       parentSessionId: persisted.parentSessionId ?? persisted.sessionId ?? this.sessionId,
       parentSessionFile: persisted.parentSessionFile,
-      // Carry any undelivered conversation payload across resume so session_start
-      // flush can still re-inject after a pause/restart gap.
-      pendingDelivery: persisted.pendingDelivery,
+      // Reopening a terminal partial/stopped run supersedes its old result marker.
+      pendingDelivery:
+        persisted.status === "completed" || persisted.status === "failed" || persisted.status === "aborted"
+          ? undefined
+          : persisted.pendingDelivery,
       lease,
       // Carry the original opt-out forward across resumes; it's fixed at
       // run-start and persistRun() re-persists it on every subsequent write.
@@ -2179,6 +2319,10 @@ export class WorkflowManager extends EventEmitter {
       // persisted policy would mis-replay this resume and re-persist the
       // downgrade (#231 R6).
       resumeMode: sanitizeResumeMode(opts?.resumeMode) ?? sanitizeResumeMode(persisted.resumeMode),
+      agentFailures: persistedFailures,
+      agentFailureRetryAttempts,
+      autoAgentFailureRetry: opts?.autoAgentFailure === true,
+      agentFailureRetryAt: undefined,
       // Restore start-time execution context: the budget the run started with
       // (legacy runs without one resume unbudgeted — never re-apply the current
       // default to a run that predates it) and the toolset tag executeRun
@@ -2268,6 +2412,8 @@ export class WorkflowManager extends EventEmitter {
     // cumulative cap across resume with no extra seeding required.
     const execution = this.executeRun(managed, script, args, {
       resumeJournal,
+      retryFailedAgents: managed.agentFailures,
+      reuseCompletedOnRetry: (managed.agentFailures?.length ?? 0) > 0 && script === persisted.script,
       resumeCheckpoint: resumeCheckpoint?.status === "resuming" ? resumeCheckpoint : undefined,
       resumeMode: managed.resumeMode,
       // Per-execution host knob (see WorkflowResumeOptions); undefined falls

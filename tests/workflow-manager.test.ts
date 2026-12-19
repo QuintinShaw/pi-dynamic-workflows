@@ -7,6 +7,7 @@ import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { AgentRunOptions, AgentUsage } from "../src/agent.js";
+import { AgentFailureScheduler } from "../src/agent-failure-scheduler.js";
 import { WorkflowError, WorkflowErrorCode } from "../src/errors.js";
 import { resumePreview } from "../src/resume-preview.js";
 import type { PersistedAgentState, PersistedRunState } from "../src/run-persistence.js";
@@ -555,7 +556,7 @@ test(
         return `${prompt}-${attempt}-${"report".repeat(500)}`;
       },
     };
-    const manager = new WorkflowManager({ cwd, agent: managerAgent });
+    const manager = new WorkflowManager({ cwd, agent: managerAgent, autoResumeAgentFailures: false });
     manager.on("error", () => {});
 
     const { runId, promise } = manager.startInBackground(threeParallelScript);
@@ -581,7 +582,7 @@ test(
     assert.doesNotMatch(resumePreview(sequential), /replay-completed/);
     assert.match(resumePreview(sequential, { resumeMode: "replay-completed" }), /reuse 0, execute 3/);
     assert.deepEqual(paused.journal?.map((e) => e.agentId).sort(), [2, 3]);
-    const cold = new WorkflowManager({ cwd, agent: managerAgent });
+    const cold = new WorkflowManager({ cwd, agent: managerAgent, autoResumeAgentFailures: false });
     cold.on("error", () => {});
     assert.equal(await cold.resume(runId), true);
     for (let i = 0; i < 2000 && cold.getRun(runId)?.status === "running"; i++) {
@@ -591,14 +592,18 @@ test(
     const fresh = new WorkflowManager({ cwd });
     const persisted = fresh.getPersistence().load(runId);
     const navigator = new NavigatorModel(fresh);
-    assert.equal(persisted?.journal, undefined);
+    // The failed p1 attempt is an unresolved partial marker, so this completed
+    // run stays resumable and keeps the journal needed to retry it in place.
+    assert.equal(persisted?.agentFailures?.length, 1);
+    assert.equal(persisted?.agentFailures?.[0].outcome, "partial");
+    assert.equal(persisted?.journal?.length, 3);
     for (const label of ["p1", "p2"]) {
       const rows = persisted?.agents.filter((row) => row.label === label) ?? [];
       assert.equal(rows.length, 2);
       assert.notEqual(rows[0].id, rows[1].id);
       assert.equal(navigator.agentDetail(runId, rows[0].id)?.result, `${label}-1-${"report".repeat(500)}`);
       if (label === "p1") assert.equal(rows[1].status, "error");
-      else assert.equal(rows[1].result, `p2-2-${"report".repeat(500)}`);
+      else assert.equal(navigator.agentDetail(runId, rows[1].id)?.result, `p2-2-${"report".repeat(500)}`);
     }
     assert.equal(persisted?.status, "completed");
     assert.equal(attempts.get("p0"), 2, "the gap call re-runs live");
@@ -1040,11 +1045,12 @@ return n`;
       agent: {
         async run(prompt, options) {
           options?.onUsage?.({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, cost: 0 });
-          if (prompt === "HANG") {
+          const basePrompt = prompt.split("\n", 1)[0];
+          if (basePrompt === "HANG") {
             if (++hangAttempts <= 2) return await new Promise((_resolve, _reject) => {});
             return "HANG-done";
           }
-          if (prompt === "LIMIT") {
+          if (basePrompt === "LIMIT") {
             if (++limitAttempts === 1) return ""; // unjournaled gap for the resume
             if (limitAttempts === 2) {
               throw new WorkflowError("upstream 429: usage limit reached", WorkflowErrorCode.PROVIDER_USAGE_LIMIT, {
@@ -1469,7 +1475,12 @@ return results`;
 test(
   "manager defaultAgentTimeoutMs applies when run options omit agentTimeoutMs",
   withTempCwd(async (cwd) => {
-    const manager = new WorkflowManager({ cwd, agent: delayedAgent(25), defaultAgentTimeoutMs: 5 });
+    const manager = new WorkflowManager({
+      cwd,
+      agent: delayedAgent(25),
+      defaultAgentTimeoutMs: 5,
+      autoResumeAgentFailures: false,
+    });
 
     const result = await manager.runSync(oneAgentScript);
 
@@ -1534,7 +1545,12 @@ test(
         });
       },
     };
-    const manager = new WorkflowManager({ cwd, agent: hangingUntilAborted, defaultAgentTimeoutMs: 20 });
+    const manager = new WorkflowManager({
+      cwd,
+      agent: hangingUntilAborted,
+      defaultAgentTimeoutMs: 20,
+      autoResumeAgentFailures: false,
+    });
 
     const result = await manager.runSync(oneAgentScript);
 
@@ -1834,7 +1850,7 @@ test(
         return `${prompt}-result`;
       },
     };
-    const manager = new WorkflowManager({ cwd, agent, defaultAgentTimeoutMs: 5000 });
+    const manager = new WorkflowManager({ cwd, agent, autoResumeAgentFailures: false });
     manager.on("error", () => {});
 
     // Three agents fanned out via parallel() with maxAgents: 3 so the cap is
@@ -2182,6 +2198,7 @@ test(
           throw new Error("agent exploded");
         },
       },
+      autoResumeAgentFailures: false,
     });
 
     await manager.runSync(oneAgentScript);
@@ -3865,7 +3882,17 @@ await checkpoint({kind:'approval', checkpointId:'gate', payload:{}});`);
     await rejected;
     assert.equal(manager.getRun(started.runId)?.status, "aborted");
     assert.equal(manager.getPersistence().load(started.runId)?.status, "aborted");
-    assert.equal(await manager.resume(started.runId, { checkpointId: "gate" }), false);
+    await manager.attachCheckpointResponse(started.runId, "gate", { approved: true });
+    assert.equal(
+      await manager.resume(started.runId, { checkpointId: "gate" }),
+      true,
+      "a stopped run with an answered checkpoint can be manually resumed",
+    );
+    assert.equal(await manager.resume(started.runId), false, "a live resumed run cannot overlap itself");
+    assert.equal(manager.stop(started.runId), true);
+    releaseAgent("late resumed");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(manager.getRun(started.runId)?.status, "aborted");
   }),
 );
 
@@ -4401,7 +4428,7 @@ test(
     let stragglerSettles = 0;
     const agent = {
       async run(prompt: string, options?: { onUsage?: (u: AgentUsage) => void }) {
-        if (prompt === "failer") {
+        if (prompt.split("\n", 1)[0] === "failer") {
           throw new WorkflowError("boom", WorkflowErrorCode.AGENT_EXECUTION_ERROR, { recoverable: false });
         }
         // "straggler": a real delay, and deliberately ignores any abort
@@ -4877,7 +4904,7 @@ test(
 );
 
 test(
-  "state transition: running -> stop -> resume (stop then try resume -> false)",
+  "state transition: running -> stop -> resume starts the same run again",
   withTempCwd(async (cwd) => {
     const da = deferredAgent();
     const manager = new WorkflowManager({ cwd, agent: da.runner });
@@ -4890,9 +4917,14 @@ test(
     assert.equal(manager.getRun(runId)?.status, "aborted");
 
     const resumed = await manager.resume(runId);
-    assert.equal(resumed, false, "cannot resume a stopped/aborted run");
+    assert.equal(resumed, true, "stopped runs are manually resumable");
+    assert.equal(manager.getRun(runId)?.status, "running");
 
     da.resolve("done");
+    for (let i = 0; i < 200 && manager.getRun(runId)?.status !== "completed"; i++) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    assert.equal(manager.getRun(runId)?.status, "completed");
     await promise.catch(() => {});
   }),
 );
@@ -5682,7 +5714,7 @@ test(
     let resolveHang: ((v: unknown) => void) | undefined;
     const agent = {
       async run(prompt: string, options?: { onUsage?: (u: AgentUsage) => void }) {
-        if (prompt === "A1") {
+        if (prompt.split("\n", 1)[0] === "A1") {
           aAttempts++;
           if (aAttempts === 1) {
             throw new WorkflowError("fatal agent error", WorkflowErrorCode.AGENT_EXECUTION_ERROR, {
@@ -7141,6 +7173,7 @@ await agent('OLD-B')`;
           return "";
         },
       },
+      autoResumeAgentFailures: false,
     });
     manager.on("error", () => {});
     manager.getPersistence().save({
@@ -7415,11 +7448,12 @@ test(
       cwd,
       agent: {
         async run(prompt: string) {
-          seen.push(prompt);
+          seen.push(prompt.split("\n", 1)[0]);
           if (seen.length > 2) return "";
           return "ok";
         },
       },
+      autoResumeAgentFailures: false,
     });
     manager.on("error", () => {});
     const { runId, promise } = manager.startInBackground(script);
@@ -7445,7 +7479,359 @@ test(
       await new Promise((r) => setTimeout(r, 1));
     const reverted = manager.getPersistence().load(runId);
     assert.ok(reverted);
-    assert.equal(seen.length, callsBefore);
-    assert.match(resumePreview(reverted), /reuse 2, execute 0/);
+    // The edited call's failure marker for "downstream" matches its unchanged
+    // hash, so reverting retries it rather than replaying the older success.
+    assert.equal(seen.length, callsBefore + 1);
+    assert.match(resumePreview(reverted), /reuse 1, execute 1/);
+  }),
+);
+
+test(
+  "default agent failure pauses and manual resume reruns only the failed call with a bounded retry prompt",
+  withTempCwd(async (cwd) => {
+    const prompts: string[] = [];
+    let failed = false;
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(prompt: string) {
+          if (prompt === "first") return "cached";
+          prompts.push(prompt);
+          if (!failed) {
+            failed = true;
+            throw new WorkflowError("upstream reset", WorkflowErrorCode.AGENT_TIMEOUT, { recoverable: true });
+          }
+          return "recovered";
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const script = `export const meta = { name: 'agent_failure_resume', description: 'retry' }
+const a = await agent("first", { retries: 0 })
+const b = await agent("second", { retries: 0, label: "flaky" })
+return { a, b }`;
+    const { runId, promise } = manager.startInBackground(script);
+    await promise.catch(() => {});
+    const paused = manager.getPersistence().load(runId);
+    assert.equal(paused?.status, "paused");
+    assert.equal(paused?.pauseReason, "agent_failure");
+    assert.equal(paused?.agentFailures?.length, 1);
+    assert.equal(paused?.agentFailures?.[0].callId, `${runId}:1`);
+    assert.equal(paused?.agentFailures?.[0].outcome, "paused");
+    assert.deepEqual(prompts, ["second"]);
+
+    assert.equal(await manager.resume(runId), true);
+    for (let i = 0; i < 2000 && manager.getRun(runId)?.status === "running"; i++)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    const final = manager.getPersistence().load(runId);
+    assert.equal(final?.status, "completed");
+    assert.deepEqual(final?.result, { a: "cached", b: "recovered" });
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1], /^second/);
+    assert.match(prompts[1], /<prior_attempt_summary>/);
+    assert.match(prompts[1], /upstream reset/);
+    assert.equal(prompts[1].split("upstream reset").length, 2, "retry summary is not accumulated");
+    assert.equal(final?.agentFailures, undefined);
+  }),
+);
+
+test(
+  "switch off keeps null-on-failure while manual resume reuses completed downstream work",
+  withTempCwd(async (cwd) => {
+    const calls: string[] = [];
+    let flakyCalls = 0;
+    const manager = new WorkflowManager({
+      cwd,
+      autoResumeAgentFailures: false,
+      agent: {
+        async run(prompt: string) {
+          calls.push(prompt.startsWith("flaky") ? "flaky" : prompt);
+          if (prompt.startsWith("flaky")) {
+            if (++flakyCalls === 1)
+              throw new WorkflowError("temporary failure", WorkflowErrorCode.AGENT_TIMEOUT, { recoverable: true });
+            return "recovered";
+          }
+          return "downstream-old-null";
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const script = `export const meta = { name: 'partial_resume', description: 'partial' }
+const x = await agent("flaky", { retries: 0 })
+const y = await agent("downstream", { retries: 0 })
+return { x, y }`;
+    const { runId, promise } = manager.startInBackground(script);
+    await promise;
+    const partial = manager.getPersistence().load(runId);
+    assert.equal(partial?.status, "completed");
+    assert.deepEqual(partial?.result, { x: null, y: "downstream-old-null" });
+    assert.equal(partial?.agentFailures?.[0].outcome, "partial");
+    assert.deepEqual(calls, ["flaky", "downstream"]);
+
+    assert.equal(await manager.resume(runId), true);
+    for (let i = 0; i < 2000 && manager.getRun(runId)?.status === "running"; i++)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    const final = manager.getPersistence().load(runId);
+    assert.equal(final?.status, "completed");
+    assert.deepEqual(final?.result, { x: "recovered", y: "downstream-old-null" });
+    assert.deepEqual(calls, ["flaky", "downstream", "flaky"]);
+    assert.equal(final?.agentFailures, undefined);
+  }),
+);
+
+test(
+  "completed partial nested child resumes in its original frame without rerunning parent work",
+  withTempCwd(async (cwd) => {
+    const calls: string[] = [];
+    let childCalls = 0;
+    const child = `export const meta = { name: 'partial_child', description: 'child' }
+return await agent("child task", { retries: 0 })`;
+    const parent = `export const meta = { name: 'partial_parent', description: 'parent' }
+const before = await agent("before", { retries: 0 })
+const middle = await workflow("partial_child")
+const after = await agent("after", { retries: 0 })
+return { before, middle, after }`;
+    const manager = new WorkflowManager({
+      cwd,
+      autoResumeAgentFailures: false,
+      loadSavedWorkflow: (name: string) => (name === "partial_child" ? child : undefined),
+      agent: {
+        async run(prompt: string) {
+          calls.push(prompt.startsWith("child task") ? "child task" : prompt);
+          if (prompt.startsWith("child task")) {
+            if (++childCalls === 1)
+              throw new WorkflowError("child failed", WorkflowErrorCode.AGENT_TIMEOUT, { recoverable: true });
+            return "child-recovered";
+          }
+          return prompt;
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const { runId, promise } = manager.startInBackground(parent);
+    await promise;
+    const partial = manager.getPersistence().load(runId);
+    assert.equal(partial?.status, "completed");
+    assert.deepEqual(partial?.result, { before: "before", middle: null, after: "after" });
+    assert.equal(partial?.agentFailures?.[0].callId, `${runId}-nested1:0`);
+    assert.equal(partial?.agentFailures?.[0].frameRunId, `${runId}-nested1`);
+    assert.equal(partial?.agentFailures?.[0].outcome, "partial");
+
+    assert.equal(await manager.resume(runId), true);
+    for (let i = 0; i < 2000 && manager.getRun(runId)?.status === "running"; i++)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    const final = manager.getPersistence().load(runId);
+    assert.equal(final?.status, "completed");
+    assert.deepEqual(final?.result, { before: "before", middle: "child-recovered", after: "after" });
+    assert.deepEqual(calls, ["before", "child task", "after", "child task"]);
+    assert.equal(final?.agentFailures, undefined);
+  }),
+);
+
+test(
+  "mixed connection and agent failures require manual resume and do not arm auto retry",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(prompt: string) {
+          if (prompt === "network") {
+            throw Object.assign(new Error("socket reset"), { code: "ECONNRESET" });
+          }
+          throw new WorkflowError("model failed", WorkflowErrorCode.AGENT_TIMEOUT, { recoverable: true });
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const script = `export const meta = { name: 'mixed_failure', description: 'mixed' }
+return await parallel([
+  () => agent("network", { retries: 0 }),
+  () => agent("model", { retries: 0 }),
+])`;
+    const { runId, promise } = manager.startInBackground(script);
+    await promise.catch(() => {});
+    const paused = manager.getPersistence().load(runId);
+    assert.equal(paused?.status, "paused");
+    assert.deepEqual(paused?.agentFailures?.map((failure) => failure.kind).sort(), ["agent", "connection"]);
+    assert.equal(paused?.agentFailureRetryAt, undefined);
+    assert.equal(await manager.resume(runId, { autoAgentFailure: true }), false);
+  }),
+);
+
+test(
+  "automatic connection retries count only when the retry pauses again",
+  withTempCwd(async (cwd) => {
+    let calls = 0;
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run() {
+          calls++;
+          if (calls === 1) throw Object.assign(new Error("socket reset"), { code: "ECONNRESET" });
+          if (calls === 2) {
+            await gate;
+            throw Object.assign(new Error("socket reset"), { code: "ECONNRESET" });
+          }
+          return "connected";
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const script = `export const meta = { name: 'connection_attempts', description: 'count' }
+return await agent("fetch", { retries: 0 })`;
+    const started = manager.startInBackground(script);
+    await started.promise.catch(() => {});
+    const paused = manager.getPersistence().load(started.runId);
+    assert.equal(paused?.status, "paused");
+    assert.equal(paused?.agentFailureRetryAttempts, undefined);
+    assert.equal(await manager.resume(started.runId, { autoAgentFailure: true }), false, "retry is not due yet");
+    assert.ok(paused?.agentFailureRetryAt);
+    manager.getPersistence().save({ ...paused, agentFailureRetryAt: new Date(0).toISOString() });
+    assert.equal(
+      await manager.resume(started.runId, { autoAgentFailure: true, args: { edited: true } }),
+      false,
+      "automatic resume must use the persisted snapshot",
+    );
+
+    assert.equal(await manager.resume(started.runId, { autoAgentFailure: true }), true);
+    const running = manager.getPersistence().load(started.runId);
+    assert.equal(running?.status, "running");
+    assert.equal(running?.agentFailureRetryAttempts, undefined);
+
+    release?.();
+    for (let i = 0; i < 500 && manager.getPersistence().load(started.runId)?.status !== "paused"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    const second = manager.getPersistence().load(started.runId);
+    assert.equal(second?.agentFailureRetryAttempts, 1);
+    assert.ok(second?.agentFailureRetryAt);
+
+    assert.equal(await manager.resume(started.runId), true);
+    for (let i = 0; i < 500 && manager.getRun(started.runId)?.status === "running"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    const final = manager.getPersistence().load(started.runId);
+    assert.equal(final?.status, "completed");
+    assert.equal(final?.agentFailureRetryAttempts, undefined);
+  }),
+);
+
+test(
+  "connection pauses persist automatic retry counts and delays across restart while manual resume starts fresh",
+  withTempCwd(async (cwd) => {
+    let calls = 0;
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run() {
+          calls++;
+          if (calls <= 2) {
+            const error = Object.assign(new Error("socket reset"), { code: "ECONNRESET" });
+            throw error;
+          }
+          return "connected";
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const script = `export const meta = { name: 'connection_resume', description: 'connect' }
+return await agent("fetch", { retries: 0 })`;
+    const { runId, promise } = manager.startInBackground(script);
+    await promise.catch(() => {});
+    const first = manager.getPersistence().load(runId);
+    assert.equal(first?.status, "paused");
+    assert.equal(first?.agentFailures?.[0].kind, "connection");
+    assert.equal(first?.agentFailureRetryAttempts, undefined);
+    const firstDelay = Date.parse(first?.agentFailureRetryAt ?? "") - Date.now();
+    assert.ok(firstDelay > 26_000 && firstDelay <= 34_000, `first retry delay ${firstDelay}`);
+    assert.equal(calls, 1);
+
+    let fakeNow = Date.now();
+    let scheduled: { fn: () => void; ms: number } | undefined;
+    let schedulerDiagnostic: string | undefined;
+    const scheduler = new AgentFailureScheduler(manager, {
+      now: () => fakeNow,
+      setTimer: (fn, ms) => {
+        scheduled = { fn, ms };
+        return scheduled;
+      },
+      clearTimer: (handle) => {
+        if (scheduled === handle) scheduled = undefined;
+      },
+      onDiagnostic: (message) => {
+        schedulerDiagnostic = message;
+      },
+    });
+    assert.ok(scheduled);
+    assert.ok(scheduled.ms > 26_000 && scheduled.ms <= 34_000);
+    fakeNow += scheduled.ms;
+    const dueRetry = manager.getPersistence().load(runId);
+    assert.ok(dueRetry);
+    manager.getPersistence().save({ ...dueRetry, agentFailureRetryAt: new Date(Date.now() - 1).toISOString() });
+    const fire = scheduled.fn;
+    scheduled = undefined;
+    fire();
+    for (let i = 0; i < 2000 && (manager.getRun(runId)?.status !== "paused" || calls < 2); i++)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    const second = manager.getPersistence().load(runId);
+    assert.equal(second?.status, "paused");
+    assert.equal(calls, 2, `calls after auto resume; diagnostic ${schedulerDiagnostic}`);
+    assert.equal(second?.agentFailureRetryAttempts, 1);
+    const secondDelay = Date.parse(second?.agentFailureRetryAt ?? "") - Date.now();
+    assert.ok(secondDelay > 150_000 && secondDelay <= 205_000, `second retry delay ${secondDelay}`);
+    assert.ok(scheduled && scheduled.ms > 120_000 && scheduled.ms <= 205_000);
+    assert.equal(schedulerDiagnostic, undefined);
+
+    scheduler.dispose();
+    assert.equal(await manager.resume(runId), true);
+    for (let i = 0; i < 2000 && manager.getRun(runId)?.status === "running"; i++)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    const final = manager.getPersistence().load(runId);
+    assert.equal(final?.status, "completed");
+    assert.equal(final?.result, "connected");
+    assert.equal(final?.agentFailureRetryAttempts, undefined);
+    assert.equal(final?.agentFailures, undefined);
+    assert.equal(calls, 3);
+  }),
+);
+
+test(
+  "removed failed calls are pruned when an edited partial run completes",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({
+      cwd,
+      autoResumeAgentFailures: false,
+      agent: {
+        async run(prompt: string) {
+          if (prompt === "flaky") {
+            throw new WorkflowError("temporary failure", WorkflowErrorCode.AGENT_TIMEOUT, { recoverable: true });
+          }
+          return "old-downstream";
+        },
+      },
+    });
+    manager.on("error", () => {});
+    const script = `export const meta = { name: 'prune_stale_failure', description: 'prune' }
+const x = await agent("flaky", { retries: 0 })
+const y = await agent("downstream", { retries: 0 })
+return { x, y }`;
+    const { runId, promise } = manager.startInBackground(script);
+    await promise;
+    assert.equal(manager.getPersistence().load(runId)?.agentFailures?.length, 1);
+
+    const edited = `export const meta = { name: 'prune_stale_failure', description: 'prune' }
+return "fixed"`;
+    assert.equal(await manager.resume(runId, { script: edited }), true);
+    for (let i = 0; i < 2000 && manager.getRun(runId)?.status === "running"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    const final = manager.getPersistence().load(runId);
+    assert.equal(final?.status, "completed");
+    assert.equal(final?.result, "fixed");
+    assert.equal(final?.agentFailures, undefined);
   }),
 );

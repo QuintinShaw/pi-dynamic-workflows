@@ -65,8 +65,10 @@ export function fakeManager(
     },
     { runId: "run-0", workflowName: "older", status: "completed", phases: [], agents: [], logs: [] },
   ] as unknown as PersistedRunState[];
+  let autoResumeAgentFailures = true;
   const manager = Object.assign(emitter, {
     listRuns: () => runs,
+    listAllRuns: () => runs,
     getRun: (id: string) =>
       id === "run-1" ? ({ runId: "run-1", status: "running", snapshot } as unknown as ManagedRun) : undefined,
     pause: (id: string) => {
@@ -76,6 +78,14 @@ export function fakeManager(
     stop: (id: string) => {
       calls.push(`stop:${id}`);
       return true;
+    },
+    resume: (id: string) => {
+      calls.push(`resume:${id}`);
+      return Promise.resolve(true);
+    },
+    getAutoResumeAgentFailures: () => autoResumeAgentFailures,
+    setAutoResumeAgentFailures: (enabled: boolean) => {
+      autoResumeAgentFailures = enabled;
     },
     startInBackground: (script: string) => {
       calls.push(`start:${script.length}`);
@@ -174,7 +184,10 @@ export function webHost(bus = createEventBus()) {
 
 export function open(managerParts = fakeManager(), storageParts = fakeStorage()) {
   const host = webHost();
-  const closed = openWorkflowNavigator(host.pi, managerParts.manager, host.ui, { storage: storageParts.storage });
+  const closed = openWorkflowNavigator(host.pi, managerParts.manager, host.ui, {
+    storage: storageParts.storage,
+    saveAutoResumeAgentFailures: () => {},
+  });
   assert.equal(host.claims.length, 1, "the navigator claims its request once");
   const claim = host.claims[0];
   const props = () => claim.props();

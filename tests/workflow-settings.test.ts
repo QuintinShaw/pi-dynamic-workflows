@@ -8,7 +8,9 @@ import {
   getProjectLocalWorkflowSettingsPath,
   getWorkflowProjectSettingsPath,
   getWorkflowSettingsPath,
+  loadAutoResumeAgentFailures,
   loadWorkflowSettings,
+  saveAutoResumeAgentFailures,
   saveWorkflowSettings,
   saveWorkflowSettingsForCwd,
 } from "../src/workflow-settings.js";
@@ -38,7 +40,37 @@ describe("workflow settings", () => {
     });
   });
 
-  it("saves and loads keyword trigger preferences", () => {
+  it("keeps autoResumeAgentFailures global-only, default on, and rejects project overrides", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-dw-auto-resume-settings-"));
+    try {
+      const globalPath = join(dir, "global.json");
+      const localPath = join(dir, "local.json");
+      const projectPath = join(dir, "project.json");
+      assert.equal(loadAutoResumeAgentFailures(globalPath), true);
+      saveAutoResumeAgentFailures(false, globalPath);
+      assert.equal(loadAutoResumeAgentFailures(globalPath), false);
+      assert.deepEqual(loadWorkflowSettings({ settingsPath: globalPath }), { autoResumeAgentFailures: false });
+
+      writeFileSync(localPath, JSON.stringify({ autoResumeAgentFailures: true }), "utf-8");
+      writeFileSync(projectPath, JSON.stringify({ autoResumeAgentFailures: true, defaultEffort: "high" }), "utf-8");
+      assert.deepEqual(
+        loadWorkflowSettings({
+          settingsPath: globalPath,
+          projectLocalSettingsPath: localPath,
+          projectSettingsPath: projectPath,
+        }),
+        { autoResumeAgentFailures: false, defaultEffort: "high" },
+      );
+
+      writeFileSync(globalPath, JSON.stringify({ autoResumeAgentFailures: "no" }), "utf-8");
+      assert.equal(loadAutoResumeAgentFailures(globalPath), true);
+      assert.deepEqual(loadWorkflowSettings({ settingsPath: globalPath }), {});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("saves one setting without dropping other workflow preferences", () => {
     withSettingsPath((settingsPath) => {
       saveWorkflowSettings({ keywordTriggerEnabled: false, keywordTriggerWord: "pi-workflow" }, settingsPath);
 

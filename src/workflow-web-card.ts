@@ -53,7 +53,8 @@ export type WebCardMessage =
   | { type: "open"; view: WebCardView }
   | { type: "back" }
   | { type: "filter"; text: string; filterId?: number }
-  | { type: "pause" | "stop" | "restart" | "save"; runId: string }
+  | { type: "pause" | "stop" | "resume" | "save"; runId: string }
+  | { type: "toggleAutoResume" }
   | { type: "deleteSaved"; key: string }
   | { type: "renameSaved"; key: string; name: string };
 
@@ -67,6 +68,8 @@ export interface WebRunRow extends Tokens {
   runId: string;
   name: string;
   status: string;
+  resumable: boolean;
+  failureHint?: string;
   done: number;
   total: number;
   cost: number;
@@ -137,6 +140,7 @@ export interface WebSavedDetail {
 
 export interface WebCardProps {
   view: WebCardView;
+  autoResumeAgentFailures: boolean;
   filter: string;
   filterId: number;
   runs: WebRunRow[];
@@ -334,12 +338,15 @@ export function createWorkflowsWebCard(options: {
     const savedItems = visible.items.filter((item) => item.kind === "saved");
     const props: WebCardProps = {
       view,
+      autoResumeAgentFailures: actions.getAutoResumeAgentFailures(),
       filter,
       filterId,
       runs: runItems.slice(0, caps.runs).map(({ row }) => ({
         runId: row.runId,
         name: line(row.name),
         status: line(row.status),
+        resumable: row.resumable,
+        ...(row.failureHint ? { failureHint: line(row.failureHint) } : {}),
         done: row.done,
         total: row.total,
         cost: row.cost,
@@ -476,8 +483,11 @@ export function createWorkflowsWebCard(options: {
       case "stop":
         if (runId) actions.stop(runId);
         return;
-      case "restart":
-        if (runId) actions.restart(runId);
+      case "resume":
+        if (runId) actions.resume(runId);
+        return;
+      case "toggleAutoResume":
+        actions.toggleAutoResumeAgentFailures();
         return;
       case "save":
         if (runId) actions.save(runId);
@@ -523,6 +533,7 @@ export function createWorkflowsWebCard(options: {
    */
   const tooLarge = (props: WebCardProps): WebCardProps => ({
     view: props.view,
+    autoResumeAgentFailures: props.autoResumeAgentFailures,
     filter,
     filterId,
     runs: [],

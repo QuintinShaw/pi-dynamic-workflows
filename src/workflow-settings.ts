@@ -72,6 +72,8 @@ export interface WorkflowSettings {
    * Unsupported hosts/builtins and conflicting tools fail. Recursion stays excluded.
    */
   providerMiddlewareExtensions?: string[];
+  /** Pause exhausted recoverable agents (default true); connection failures retry automatically. Global-only. */
+  autoResumeAgentFailures?: boolean;
 }
 
 export interface WorkflowSettingsStore {
@@ -126,11 +128,23 @@ export function loadWorkflowSettings(settingsPathOrOptions?: string | WorkflowSe
     options.projectLocalSettingsPath ?? (options.cwd ? getProjectLocalWorkflowSettingsPath(options.cwd) : undefined);
   const projectPath =
     options.projectSettingsPath ?? (options.cwd ? getWorkflowProjectSettingsPath(options.cwd) : undefined);
-  return {
-    ...globalSettings,
+  const projectSettings = {
     ...(projectLocalPath ? readSettings(projectLocalPath) : {}),
     ...(projectPath ? readSettings(projectPath) : {}),
   };
+  // This preference is global-only: project files cannot opt runs into unattended retries.
+  delete projectSettings.autoResumeAgentFailures;
+  return { ...globalSettings, ...projectSettings };
+}
+
+/** Read the global-only failure-auto-resume switch (default true). */
+export function loadAutoResumeAgentFailures(settingsPath?: string): boolean {
+  return readSettings(settingsPath ?? getWorkflowSettingsPath()).autoResumeAgentFailures ?? true;
+}
+
+/** Save the global-only failure-auto-resume switch without touching project overrides. */
+export function saveAutoResumeAgentFailures(enabled: boolean, settingsPath?: string): void {
+  saveWorkflowSettings({ autoResumeAgentFailures: enabled }, settingsPath);
 }
 
 /** Merge known settings into the user-level settings file. */
@@ -231,6 +245,9 @@ function normalizeSettings(value: unknown): WorkflowSettings {
     settings.providerMiddlewareExtensions = raw.providerMiddlewareExtensions
       .filter((name): name is string => typeof name === "string" && name.trim().length > 0)
       .map((name) => name.trim());
+  }
+  if (typeof raw.autoResumeAgentFailures === "boolean") {
+    settings.autoResumeAgentFailures = raw.autoResumeAgentFailures;
   }
   return settings;
 }

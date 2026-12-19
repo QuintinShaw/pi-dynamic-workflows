@@ -174,4 +174,33 @@ describe("lastAssistantError / throwIfProviderLimit", () => {
       throwIfProviderLimit([{ role: "assistant", content: [], stopReason: "error", errorMessage: "network blip" }]),
     );
   });
+
+  it("preserves structured provider connection diagnostics as recoverable connection failures", async () => {
+    const session: StructuredSession = {
+      async prompt() {},
+      messages: [
+        {
+          role: "assistant",
+          content: [],
+          stopReason: "error",
+          errorMessage: "socket closed",
+          diagnostics: [
+            {
+              type: "api-error",
+              timestamp: 0,
+              error: { name: "APIConnectionError", message: "Connection error." },
+            },
+          ],
+        },
+      ],
+    };
+    await assert.rejects(
+      resolveStructuredOutput(session, { called: false, value: undefined }, Schema, { maxSchemaRetries: 0 }, () => ""),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, WorkflowErrorCode.AGENT_CONNECTION_FAILURE);
+        assert.equal((error as { recoverable?: boolean }).recoverable, true);
+        return true;
+      },
+    );
+  });
 });

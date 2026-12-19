@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { AgentSession, type ExtensionAPI, type ExtensionUIContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import packageJson from "../package.json" with { type: "json" };
+import { agentFailureSummary } from "./agent-failure.js";
 import {
   type ActiveStreamingWaiter,
   acquireDeliveryState,
@@ -1441,6 +1442,18 @@ export function installResultDelivery(
       error?: { message?: string };
       resetHint?: string;
     }) => {
+      if (reason === "agent_failure") {
+        const run = manager.getRun(runId);
+        if (!run?.background) return;
+        const persisted = manager.getPersistence().load(runId);
+        const hint = persisted ? agentFailureSummary({ ...persisted, status: "paused" }) : undefined;
+        const text =
+          `⏸ Background workflow ${runId} paused after an agent failure. ` +
+          `${hint ?? "Unresolved agent work is saved."} ` +
+          `Use /workflows resume ${runId} for a manual retry, or wait when automatic connection retry is scheduled.`;
+        routeBackgroundDelivery(manager, run, { kind: "text", text }, text);
+        return;
+      }
       if (reason !== "usage_limit") return;
       const run = manager.getRun(runId);
       if (!run?.background) return;
@@ -1518,14 +1531,16 @@ export function renderPanel(manager: WorkflowManager, theme: Theme, width?: numb
   const active = all.filter((r) => r.status === "running" || r.status === "paused");
   const pending = all.filter((r) => r.status !== "running" && r.status !== "paused" && r.pendingDelivery);
   if (!active.length && !pending.length) return [];
-  const rows = active.map((r) => {
+  const rows = active.flatMap((r) => {
     const live = manager.getRun(r.runId);
     const summary = runSummary(r);
     const agents = live?.snapshot.agents;
     const done = agents ? agents.filter((a) => a.status === "done").length : summary.done;
     const icon = r.status === "paused" ? "⏸" : "◆";
     const phase = live?.snapshot.currentPhase ? ` · ${live.snapshot.currentPhase}` : "";
-    return `  ${icon} ${r.workflowName}  ${done}/${agents?.length ?? summary.total} agents${phase}`;
+    const row = `  ${icon} ${r.workflowName}  ${done}/${agents?.length ?? summary.total} agents${phase}`;
+    const failureHint = r.status === "paused" ? agentFailureSummary(r) : undefined;
+    return failureHint ? [row, `    ${failureHint}`] : [row];
   });
   const pendingRows = pending.map((r) => `  ⏳ ${r.workflowName}  ${r.status}, result delivery pending`);
   // Finished runs leave this live panel but are kept in the navigator. Tell the
