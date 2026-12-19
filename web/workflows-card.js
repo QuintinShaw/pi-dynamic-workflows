@@ -163,10 +163,11 @@ function phaseStatus(phase) {
 /** The part of the props a view draws, so an update that changes none of it draws nothing. */
 function viewContent(props) {
   const view = props.view;
-  if (view.kind === "run") return props.run;
-  if (view.kind === "agent") return [props.run?.name, props.agent];
-  if (view.kind === "saved") return props.savedDetail;
-  return [props.runs, props.saved, props.omitted, props.filter, props.filterId];
+  const auto = props.autoResumeAgentFailures;
+  if (view.kind === "run") return [props.run, auto];
+  if (view.kind === "agent") return [props.run?.name, props.agent, auto];
+  if (view.kind === "saved") return [props.savedDetail, auto];
+  return [props.runs, props.saved, props.omitted, props.filter, props.filterId, auto];
 }
 
 function viewKey(view) {
@@ -189,7 +190,7 @@ function itemId(view) {
 }
 
 /** Keys that change something or move between views act once per press, never on auto-repeat. */
-const ONCE = new Set(["Enter", "ArrowRight", "ArrowLeft", "Escape", "q", "p", "x", "r", "s", "/"]);
+const ONCE = new Set(["Enter", "ArrowRight", "ArrowLeft", "Escape", "q", "p", "x", "a", "r", "s", "/"]);
 
 export default function workflowsCard(initial) {
   let card = initial;
@@ -307,7 +308,7 @@ export default function workflowsCard(initial) {
     draw();
   }
 
-  /** Pause, stop, restart, save: as the TUI's p, x, r and s. */
+  /** Pause, stop, resume, save: as the TUI's p, x, r and s. */
   function runAction(type, run) {
     if (type === "pause") ask("pause", { runId: run.runId }, `Pause ${run.name} (${run.runId})?`);
     else if (type === "stop") ask("stop", { runId: run.runId }, `Stop ${run.name} (${run.runId})?`);
@@ -421,6 +422,7 @@ export default function workflowsCard(initial) {
     for (const run of runs) {
       const meta = join([run.runId, run.status, `${run.done}/${run.total} agents`, tokenText(run), costText(run.cost)]);
       body.append(row(run.status, run.name, meta, "", { view: { kind: "run", runId: run.runId }, run }));
+      if (run.failureHint) body.append(el("div", "wf-note", run.failureHint));
     }
     if (props.omitted && props.omitted.runs > 0) {
       body.append(el("div", "wf-note", `${props.omitted.runs} older runs not shown. Filter to find them.`));
@@ -460,14 +462,20 @@ export default function workflowsCard(initial) {
       join([run.runId, `${done}/${total} agents`, tokenText(sum), listed && costText(listed.cost)]),
     );
     body.append(sub);
+    if (listed?.failureHint) body.append(el("div", "wf-note", listed.failureHint));
     const actions = el("div", "wf-actions");
     const target = { runId: run.runId, name: run.name };
     if (run.status === "running") actions.append(button("Pause", "wf-button", () => runAction("pause", target)));
     if (run.status === "running" || run.status === "paused") {
       actions.append(button("Stop", "wf-button danger", () => runAction("stop", target)));
     }
-    actions.append(button("Restart", "wf-button", () => runAction("restart", target)));
+    if (listed?.resumable) actions.append(button("Resume", "wf-button", () => runAction("resume", target)));
     actions.append(button("Save", "wf-button", () => runAction("save", target)));
+    actions.append(
+      button(`Auto-resume: ${props.autoResumeAgentFailures ? "On" : "Off"}`, "wf-button", () =>
+        send({ type: "toggleAutoResume" }),
+      ),
+    );
     body.append(actions);
     if (!run.phases.length) body.append(el("div", "wf-empty", "No agents yet."));
     for (const phase of run.phases) {
@@ -612,10 +620,11 @@ export default function workflowsCard(initial) {
   }
 
   function drawFoot(kind) {
+    const auto = `a auto-resume: ${props.autoResumeAgentFailures ? "On" : "Off"}`;
     const hints = {
-      runs: "↑↓ select · Enter open · / filter · p pause · x stop/delete · r restart/rename · s save · Esc close",
-      run: "↑↓ select · Enter open · p pause · x stop · r restart · s save · Esc back",
-      agent: "↑↓ scroll · p pause · x stop · r restart · s save · Esc back",
+      runs: `↑↓ select · Enter open · / filter · p pause · x stop/delete · r resume/rename · ${auto} · s save · Esc close`,
+      run: `↑↓ select · Enter open · p pause · x stop · r resume · ${auto} · s save · Esc back`,
+      agent: `↑↓ scroll · p pause · x stop · r resume · ${auto} · s save · Esc back`,
       saved: "r rename · x delete · Esc back",
     };
     foot.textContent = hints[kind] || "";
@@ -778,7 +787,8 @@ export default function workflowsCard(initial) {
     else if (key === "/" && view.kind === "runs") filter.focus();
     else if (key === "p" && run) runAction("pause", run);
     else if (key === "x" && run) runAction("stop", run);
-    else if (key === "r" && run) runAction("restart", run);
+    else if (key === "r" && run) runAction("resume", run);
+    else if (key === "a" && view.kind !== "saved") send({ type: "toggleAutoResume" });
     else if (key === "s" && run) runAction("save", run);
     else if (key === "x" && saved) savedAction("delete", saved);
     else if (key === "r" && saved) savedAction("rename", saved);

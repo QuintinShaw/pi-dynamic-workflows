@@ -2,6 +2,7 @@ import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { createCodingTools, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentFailureScheduler } from "./agent-failure-scheduler.js";
 import { registerBuiltinWorkflows } from "./builtin-commands.js";
 import { createEffortState, type EffortState, registerEffortCommand } from "./effort-command.js";
 import {
@@ -31,7 +32,7 @@ import { WorkflowManager } from "./workflow-manager.js";
 import { installWorkflowProgress } from "./workflow-progress.js";
 import { createWorkflowResultRenderer } from "./workflow-result-renderer.js";
 import { createWorkflowStorage, type WorkflowStorage } from "./workflow-saved.js";
-import { loadWorkflowSettings, saveWorkflowSettingsForCwd } from "./workflow-settings.js";
+import { loadAutoResumeAgentFailures, loadWorkflowSettings, saveWorkflowSettingsForCwd } from "./workflow-settings.js";
 import { createWorkflowTool } from "./workflow-tool.js";
 import { registerWorkflowModelsCommand } from "./workflows-models-command.js";
 
@@ -108,6 +109,7 @@ function buildManagerOptions(cwd: string, storage: WorkflowStorage) {
     defaultAgentRetries: settings.defaultAgentRetries,
     persistAgentSessions: settings.persistAgentSessions,
     inheritMainModel: settings.inheritMainModel,
+    autoResumeAgentFailures: loadAutoResumeAgentFailures(),
   };
 }
 
@@ -215,6 +217,7 @@ export default function extension(pi: ExtensionAPI, renderWorkflowResult = creat
   let disposeControlToolActivation = activateControlToolOnRunStart(manager);
 
   let usageLimitScheduler = new UsageLimitScheduler(manager);
+  let agentFailureScheduler = new AgentFailureScheduler(manager);
   let disposeProgress: ReturnType<typeof installWorkflowProgress> | undefined;
 
   pi.on("session_shutdown", (event?: { reason?: string; targetSessionFile?: string }) => {
@@ -222,6 +225,7 @@ export default function extension(pi: ExtensionAPI, renderWorkflowResult = creat
     // be handed off or paused, so late events cannot mutate the outgoing host.
     disposeControlToolActivation();
     usageLimitScheduler.dispose();
+    agentFailureScheduler.dispose();
     // Always stop live sends first so a completion racing teardown cannot
     // deliver into the outgoing session (or throw on a just-stale ctx and be
     // lost). Replacement reasons stage the runtime for the next generation
@@ -304,6 +308,8 @@ export default function extension(pi: ExtensionAPI, renderWorkflowResult = creat
       disposeControlToolActivation = activateControlToolOnRunStart(manager);
       usageLimitScheduler.dispose();
       usageLimitScheduler = new UsageLimitScheduler(manager);
+      agentFailureScheduler.dispose();
+      agentFailureScheduler = new AgentFailureScheduler(manager);
     } else if (cwd !== sessionCwd) {
       // Manager already owns the session project; just align the local cwd/storage.
       cwd = sessionCwd;

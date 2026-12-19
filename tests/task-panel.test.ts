@@ -1851,6 +1851,46 @@ describe("installResultDelivery", () => {
     assert.ok(!calls[0].content.includes("failed"), "should not say failed");
   });
 
+  it("delivers a resumable connection-retry message on an agent-failure paused event", () => {
+    const pi = createMockPi();
+    const manager = createMockManager(makeRun());
+    manager.getPersistence().save({
+      runId: "test-run-1",
+      workflowName: "demo",
+      status: "paused",
+      pauseReason: "agent_failure",
+      phases: [],
+      agents: [],
+      logs: [],
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      agentFailures: [
+        {
+          callId: "test-run-1:0",
+          frameRunId: "test-run-1",
+          index: 0,
+          hash: "a".repeat(64),
+          kind: "connection",
+          outcome: "paused",
+          diagnostic: "socket reset",
+          digest: "",
+        },
+      ],
+      agentFailureRetryAttempts: 1,
+      agentFailureRetryAt: new Date(Date.now() + 180_000).toISOString(),
+    });
+
+    setup(pi, manager);
+    manager.emit("paused", { runId: "test-run-1", reason: "agent_failure" });
+
+    const calls = piCalls(pi);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].content.includes("paused after an agent failure"));
+    assert.ok(calls[0].content.includes("connection retry 2/5"), "should report the next automatic retry");
+    assert.ok(calls[0].content.includes("socket reset"), "should include the sanitized diagnostic");
+    assert.ok(calls[0].content.includes("/workflows resume test-run-1"));
+  });
+
   it("ignores a manual pause (no reason) — no delivery", () => {
     const pi = createMockPi();
     const manager = createMockManager(makeRun());
@@ -1926,7 +1966,10 @@ describe("installResultDelivery", () => {
       assert.equal(manager.getRun(runId)?.status, "aborted");
       assert.equal(errors.length, 0, "manual stop teardown is not an unexpected error");
       assert.equal(piCalls(pi).length, 0, "manual stop must not deliver a failed background result");
-      assert.equal(await manager.resume(runId), false, "a stopped run remains non-resumable");
+      assert.equal(await manager.resume(runId), true, "a stopped run is resumable as the same run");
+      assert.equal(manager.stop(runId), true);
+      agent.resolve(1);
+      await new Promise((resolve) => setTimeout(resolve, 10));
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -3027,7 +3070,7 @@ return await agent('x', { label: 'solo' })`;
 
   /** Complete an all-failed background run with no endpoint bound, leaving delivery pending on disk. */
   async function completeAllFailedUndelivered(cwd: string): Promise<{ runId: string; manager: WorkflowManager }> {
-    const manager = new WorkflowManager({ cwd, agent: failingAgent });
+    const manager = new WorkflowManager({ cwd, agent: failingAgent, autoResumeAgentFailures: false });
     mod.installResultDelivery(createMockPi(), manager);
     manager.setSessionId(SESSION);
     const { runId, promise } = manager.startInBackground(allFailScript);
@@ -3094,6 +3137,7 @@ return await agent('x', { label: 'solo' })`;
           return controlled.runner.run();
         },
       },
+      autoResumeAgentFailures: false,
     });
     manager.on("error", () => {});
     try {

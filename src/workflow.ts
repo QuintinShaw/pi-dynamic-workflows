@@ -8,6 +8,13 @@ import type { Node } from "acorn";
 import { parse } from "acorn";
 import type { TSchema } from "typebox";
 import { type AgentRunOptions, WorkflowAgent, type WorkflowAgentOptions } from "./agent.js";
+import {
+  agentFailureKind,
+  buildRetryPrompt,
+  makeAgentFailure,
+  type PersistedAgentFailure,
+  WorkflowAgentFailureSuspensionError,
+} from "./agent-failure.js";
 import type { AgentHistoryEntry } from "./agent-history.js";
 import {
   type AgentDefinition,
@@ -155,6 +162,8 @@ export interface SharedRuntime {
   activeCheckpointId: string | null;
   /** Persisted response currently being consumed by exactly one checkpoint in the run tree. */
   activeCheckpointResponse: WorkflowCheckpoint | null;
+  /** An accepted unresolved-agent pause must not be swallowed into a result. */
+  agentFailureSuspension?: WorkflowAgentFailureSuspensionError;
   /** Every durable checkpoint ID encountered across outer and nested workflow frames. */
   seenCheckpointIds: Set<string>;
   /** A durably accepted suspension cannot be swallowed into a successful run. */
@@ -189,6 +198,8 @@ export interface SharedRuntime {
   activeThreads: Set<string>;
   /** Whether a threaded call has invalidated journal replay for the remaining run tree. */
   resumeBarrierReached: boolean;
+  /** Whether same-generation completed work may replay across a failed-agent gap. */
+  reuseCompletedOnRetry: boolean;
 }
 
 /** Runtime instrumentation for workflow boundaries, quality helpers, and control attempts. */
@@ -284,6 +295,14 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
    * to the start-time scan (#231 R22).
    */
   resumeJournal?: Map<string, JournalEntry>;
+  /** Resume: unresolved failed calls to retry with bounded prior-attempt context. */
+  retryFailedAgents?: PersistedAgentFailure[];
+  /** Resume: reuse every other hash-matching completed journal entry around failures. */
+  reuseCompletedOnRetry?: boolean;
+  /** Default true: exhausted recoverable failures pause instead of returning null. */
+  autoResumeAgentFailures?: boolean;
+  /** Report a persisted unresolved failure (paused, failed, or completed-partial). */
+  onAgentFailure?: (failure: PersistedAgentFailure) => void;
   /** Resume: the run being resumed (informational; enables resume mode). */
   resumeFromRunId?: string;
   /**
@@ -905,6 +924,7 @@ export async function runWorkflow<T = unknown>(
     inFlight: new Set<Promise<unknown>>(),
     activeThreads: new Set<string>(),
     resumeBarrierReached: false,
+    reuseCompletedOnRetry: options.reuseCompletedOnRetry === true,
   };
   if (!shared.pendingUsageFinalizers) {
     shared.pendingUsageFinalizers = new Set<() => void>();
@@ -1015,6 +1035,7 @@ export async function runWorkflow<T = unknown>(
 
   const throwIfAborted = () => {
     if (!options.signal?.aborted && shared.checkpointSuspension) throw shared.checkpointSuspension;
+    if (!options.signal?.aborted && shared.agentFailureSuspension) throw shared.agentFailureSuspension;
     if (isAborted()) {
       throw new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, { recoverable: true });
     }
@@ -1215,13 +1236,18 @@ export async function runWorkflow<T = unknown>(
     // Capture before limiter admission: a later parallel thread may set the barrier.
     const replayBarrier = shared.resumeBarrierReached;
     const cached = agentOptions.thread ? undefined : options.resumeJournal?.get(deltaKey);
+    const retryFailure = options.retryFailedAgents?.find((failure) => failure.callId === deltaKey);
+    const retryingFailure = retryFailure !== undefined && retryFailure.hash === callHash;
+    if (retryFailure && !retryingFailure) shared.reuseCompletedOnRetry = false;
+    const reuseCompleted = shared.reuseCompletedOnRetry;
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
     if (
-      !shared.resumeBarrierReached &&
+      !retryingFailure &&
+      (!shared.resumeBarrierReached || reuseCompleted) &&
       hashMatches &&
       !cachedEmptyOutput &&
-      journalReplayAllowed(callIndex, replayGen)
+      (reuseCompleted || journalReplayAllowed(callIndex, replayGen))
     ) {
       // Replay preserves the journaled model and historical session identity.
       const replayModel = cached.model ?? displayModel;
@@ -1302,6 +1328,10 @@ export async function runWorkflow<T = unknown>(
       const timeout = agentOptions.timeoutMs !== undefined ? agentOptions.timeoutMs : agentTimeoutMs;
       const retryAttempts = normalizeAgentRetries(agentOptions.retries ?? options.agentRetries ?? 0);
       const maxAttempts = retryAttempts + 1;
+      // The retry context changes the delivered prompt but deliberately NOT callHash:
+      // replay identity remains the original logical call, and the summary is local data.
+      const effectivePrompt = retryingFailure ? buildRetryPrompt(prompt, retryFailure) : prompt;
+      let lastHistory: AgentHistoryEntry[] = [];
 
       // Requested isolation is mandatory for this call; retained trees belong
       // to their original execution, not a later retry/resume.
@@ -1348,6 +1378,7 @@ export async function runWorkflow<T = unknown>(
         });
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           const attemptUsage = usageTracker.startAttempt();
+          lastHistory = [];
           const finalizeAttemptUsage = () => attemptUsage.commitTerminalUsage();
           pendingUsageFinalizers.add(finalizeAttemptUsage);
           const externalSignal = options.signal;
@@ -1382,7 +1413,7 @@ export async function runWorkflow<T = unknown>(
               onRunFatal = () => agentController.abort();
               shared.runFatalController.signal.addEventListener("abort", onRunFatal, { once: true });
             }
-            runPromise = agentRunner.run(prompt, {
+            runPromise = agentRunner.run(effectivePrompt, {
               label,
               // Identifiable name for persisted sessions (persistAgentSessions).
               sessionName: agentOptions.thread
@@ -1449,6 +1480,7 @@ export async function runWorkflow<T = unknown>(
                 options.onAgentSession?.({ callId: deltaKey, sessionId, sessionFile });
               },
               onHistory: (history: AgentHistoryEntry[]) => {
+                lastHistory = history;
                 if (shared.agentCallbacksClosed) return;
                 options.onAgentHistory?.({ id: deltaKey, label, phase: assignedPhase, history });
               },
@@ -1582,17 +1614,57 @@ export async function runWorkflow<T = unknown>(
               recoverable: workflowError.recoverable,
             });
 
+            const autoPause = options.autoResumeAgentFailures === true;
             if (workflowError.recoverable) {
               if (cancelled) {
                 log(`agent "${label}" cancelled: ${workflowError.code} ${workflowError.message}`);
                 return null;
               }
+              const failure = makeAgentFailure({
+                frameRunId: runId,
+                index: callIndex,
+                hash: callHash,
+                kind: agentFailureKind(workflowError),
+                outcome: autoPause ? "paused" : "partial",
+                error: workflowError,
+                history: lastHistory,
+              });
+              options.onAgentFailure?.(failure);
               log(
                 `agent "${label}" exhausted ${maxAttempts} attempt${maxAttempts === 1 ? "" : "s"}: ${workflowError.code} ${workflowError.message}`,
               );
+              if (autoPause) {
+                const suspension = new WorkflowAgentFailureSuspensionError(failure);
+                shared.agentFailureSuspension ??= suspension;
+                throw suspension;
+              }
               return null;
             }
-            throw workflowError;
+            const durableFailure =
+              workflowError.code !== WorkflowErrorCode.PROVIDER_USAGE_LIMIT &&
+              workflowError.code !== WorkflowErrorCode.WORKFLOW_ABORTED &&
+              workflowError.code !== WorkflowErrorCode.AGENT_ABORTED &&
+              workflowError.code !== WorkflowErrorCode.TOKEN_BUDGET_EXHAUSTED &&
+              workflowError.code !== WorkflowErrorCode.AGENT_LIMIT_EXCEEDED;
+            const failure = durableFailure
+              ? makeAgentFailure({
+                  frameRunId: runId,
+                  index: callIndex,
+                  hash: callHash,
+                  kind: agentFailureKind(workflowError),
+                  outcome: "failed",
+                  error: workflowError,
+                  history: lastHistory,
+                })
+              : undefined;
+            if (failure) options.onAgentFailure?.(failure);
+            throw new WorkflowError(workflowError.message, workflowError.code, {
+              recoverable: workflowError.recoverable,
+              agentLabel: workflowError.agentLabel,
+              details: workflowError.details,
+              resetHint: workflowError.resetHint,
+              agentFailure: failure,
+            });
           } finally {
             pendingUsageFinalizers.delete(finalizeAttemptUsage);
             // Drop this attempt's abort listeners so they don't accrue one entry
@@ -1643,6 +1715,7 @@ export async function runWorkflow<T = unknown>(
               return await thunk();
             } catch (error) {
               if (error instanceof WorkflowCheckpointSuspensionError) throw error;
+              if (error instanceof WorkflowAgentFailureSuspensionError) throw error;
               if (isAborted()) throw error;
               const workflowError = wrapError(error);
               // Non-recoverable failures (token budget / agent limit exhausted) must
@@ -1693,6 +1766,7 @@ export async function runWorkflow<T = unknown>(
                 throwIfAborted();
               } catch (error) {
                 if (error instanceof WorkflowCheckpointSuspensionError) throw error;
+                if (error instanceof WorkflowAgentFailureSuspensionError) throw error;
                 if (isAborted()) throw error;
                 const workflowError = wrapError(error);
                 // Non-recoverable failures halt the whole run (see parallel()).
@@ -1824,7 +1898,8 @@ export async function runWorkflow<T = unknown>(
           sharedRuntime: shared,
           // Propagate the parent's store so nested agents share the same key-value space.
           sharedStore: store,
-          resumeJournal: prefixIntact ? options.resumeJournal : undefined,
+          resumeJournal: prefixIntact || shared.reuseCompletedOnRetry ? options.resumeJournal : undefined,
+          reuseCompletedOnRetry: shared.reuseCompletedOnRetry,
           resumeFromRunId: undefined,
           // Reuse the same runner so named threads span parent/child frames but
           // still die with this one top-level runWorkflow invocation.
@@ -2241,7 +2316,7 @@ export async function runWorkflow<T = unknown>(
     const result = await new vm.Script(wrapped, { filename: `${meta.name || "workflow"}.js` }).runInContext(context);
     // Even a script-level catch must not convert an accepted durable pause to
     // completion. External cancellation retains priority over suspension.
-    if (shared.checkpointSuspension) throwIfAborted();
+    if (shared.checkpointSuspension || shared.agentFailureSuspension) throwIfAborted();
 
     // Persist logs
     const logFile = logger.persist();
@@ -2291,7 +2366,9 @@ export async function runWorkflow<T = unknown>(
     // (double-paid) on resume. The finally drain below waits them out so their
     // results journal for free before the suspension propagates.
     const isCheckpointSuspension = shared.checkpointSuspension !== undefined && error === shared.checkpointSuspension;
-    if (isTopLevelRun && !isCheckpointSuspension) {
+    const isAgentFailureSuspension =
+      shared.agentFailureSuspension !== undefined && error === shared.agentFailureSuspension;
+    if (isTopLevelRun && !isCheckpointSuspension && !isAgentFailureSuspension) {
       // Notify the host before the cooperative drain below. A pause/stop can be
       // requested while siblings settle, but it must not erase a provider-limit
       // error that had already escaped this top-level workflow.

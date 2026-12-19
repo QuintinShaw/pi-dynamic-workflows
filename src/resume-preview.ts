@@ -1,4 +1,5 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
+import { agentFailureSummary, sanitizePersistedAgentFailures } from "./agent-failure.js";
 import { type PersistedAgentState, type PersistedRunState, sanitizeResumeMode } from "./run-persistence.js";
 import type { WorkflowResumeOptions } from "./workflow-manager.js";
 
@@ -12,7 +13,14 @@ function previewLabel(label: string): string {
 
 /** Estimate known calls without executing workflow code or changing replay policy. */
 export function resumePreview(run?: PersistedRunState, options?: WorkflowResumeOptions): string {
-  if (!run || !["paused", "failed", "pending"].includes(run.status) || !Array.isArray(run.agents)) return "";
+  const failures = sanitizePersistedAgentFailures(run?.agentFailures);
+  const resumableStatus =
+    run?.status === "paused" ||
+    run?.status === "failed" ||
+    run?.status === "pending" ||
+    run?.status === "aborted" ||
+    (run?.status === "completed" && failures.length > 0);
+  if (!run || !resumableStatus || !Array.isArray(run.agents)) return "";
   const mode = sanitizeResumeMode(options?.resumeMode) ?? sanitizeResumeMode(run.resumeMode) ?? "prefix";
   const edited =
     (options?.script !== undefined && options.script !== run.script) ||
@@ -27,6 +35,10 @@ export function resumePreview(run?: PersistedRunState, options?: WorkflowResumeO
     if (Number.isSafeInteger(index) && index >= 0) {
       if ((row.dispatchOrder ?? 0) >= (calls.get(index)?.dispatchOrder ?? 0)) calls.set(index, row);
     } else unknown++;
+  }
+  const failedHashes = new Map<string, string>();
+  for (const failure of failures) {
+    failedHashes.set(failure.callId, failure.hash);
   }
   const cached = new Map<number, string>();
   for (const entry of Array.isArray(run.journal) ? run.journal : []) {
@@ -51,7 +63,8 @@ export function resumePreview(run?: PersistedRunState, options?: WorkflowResumeO
     if (!cached.has(index) && row.dispatchGroup !== group) sameWindow = false;
     const sibling = index < barrier && index > gap && sameWindow && row.dispatchGroup === group && cached.has(index);
     if (sibling) siblings++;
-    if (cached.has(index) && (index < gap || (mode === "replay-completed" && sibling))) reuse++;
+    const retrying = row.callHash !== undefined && failedHashes.get(`${run.runId}:${index}`) === row.callHash;
+    if (!retrying && cached.has(index) && (index < gap || (mode === "replay-completed" && sibling))) reuse++;
     else if (row.status === "done") repeats.push(previewLabel(row.label));
   }
   const lines = [`Resume estimate (${mode}, known top-level calls): reuse ${reuse}, execute ${calls.size - reuse}.`];
@@ -75,6 +88,8 @@ export function resumePreview(run?: PersistedRunState, options?: WorkflowResumeO
     );
   if (unknown)
     lines.push(`${unknown} nested or unidentified rows excluded. Nested changes may invalidate later calls.`);
+  const failureHint = agentFailureSummary(run);
+  if (failureHint) lines.push(failureHint);
   if (edited)
     lines.unshift(
       "Script or arguments changed. These counts describe the previous script only. Changed calls and their suffix run again.",
