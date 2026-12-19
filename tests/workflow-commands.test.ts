@@ -136,7 +136,7 @@ test("/workflows run without prompt warns usage", async () => {
   assert.equal(h.sent.length, 0);
   assert.equal(h.notified.length, 1);
   assert.equal(h.notified[0].type, "warning");
-  assert.match(h.notified[0].message, /Usage: \/workflows run <prompt>/);
+  assert.match(h.notified[0].message, /Usage: \/workflows run \[off\|high\|ultra\] <prompt>/);
 });
 
 test("/workflows run <prompt> sends a forced workflow follow-up turn", async () => {
@@ -178,6 +178,59 @@ test("/workflows run carries standing effort directives", async () => {
   const h = harness({}, { effort });
   await h.run("run do X");
   assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("do X", effortDirective("ultra")));
+});
+
+test("/workflows run accepts per-run effort modifiers", async () => {
+  const cases: Array<[string, "off" | "high" | "ultra", string]> = [
+    ["off", "off", "audit auth"],
+    ["high", "high", "audit auth"],
+    ["ultra", "ultra", "audit auth"],
+    ["Off", "off", "audit auth"],
+    ["HIGH", "high", "audit auth"],
+    ["UlTrA", "ultra", "audit auth"],
+  ];
+  for (const [modifier, level, prompt] of cases) {
+    const h = harness();
+    await h.run(`run ${modifier} ${prompt}`);
+    assert.equal(h.sent.length, 1, `${modifier} should send one workflow turn`);
+    assert.equal(h.sent[0].content, buildForcedWorkflowPrompt(prompt, effortDirective(level)));
+    assert.match(h.notified[0]?.message ?? "", new RegExp(`Running workflow: ${prompt}`));
+  }
+});
+
+test("/workflows run modifiers override standing effort without changing it", async () => {
+  const standing = createEffortState();
+  standing.level = "ultra";
+  const h = harness({}, { effort: standing });
+  await h.run("run off do X");
+  await h.run("run high do Y");
+  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("do X"));
+  assert.equal(h.sent[1].content, buildForcedWorkflowPrompt("do Y", effortDirective("high")));
+  assert.equal(standing.level, "ultra", "one command must not change session effort");
+
+  const off = createEffortState();
+  const h2 = harness({}, { effort: off });
+  await h2.run("run ultra do Z");
+  assert.equal(h2.sent[0].content, buildForcedWorkflowPrompt("do Z", effortDirective("ultra")));
+  assert.equal(off.level, "off", "one command must not change session effort");
+});
+
+test("/workflows run only consumes exact effort modifiers", async () => {
+  const h = harness();
+  await h.run("run high-level audit auth");
+  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("high-level audit auth"));
+
+  const missing = harness();
+  for (const modifier of ["off", "high", "ultra", "HIGH"]) {
+    await missing.run(`run ${modifier}`);
+  }
+  assert.equal(missing.sent.length, 0);
+  assert.equal(missing.notified.length, 4);
+  assert.ok(
+    missing.notified.every(
+      (n) => n.type === "warning" && /Usage: \/workflows run \[off\|high\|ultra\] <prompt>/.test(n.message),
+    ),
+  );
 });
 
 test("/workflows stop <id> calls manager.stop", async () => {

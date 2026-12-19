@@ -32,9 +32,9 @@ const STATUS_ICON: Record<string, string> = {
 };
 
 const USAGE =
-  "Usage: /workflows [list] | run <prompt> | status <id> | watch <id> | stop <id> | pause <id> | resume <id> [prefix|replay-completed] | rm <id> | save <name> [runId]";
+  "Usage: /workflows [list] | run [off|high|ultra] <prompt> | status <id> | watch <id> | stop <id> | pause <id> | resume <id> [prefix|replay-completed] | rm <id> | save <name> [runId]";
 
-const RUN_USAGE = "Usage: /workflows run <prompt> — force a dynamic workflow from the prompt";
+const RUN_USAGE = "Usage: /workflows run [off|high|ultra] <prompt> — force a dynamic workflow from the prompt";
 
 function summarizeRun(run: PersistedRunState): string {
   const icon = STATUS_ICON[run.status] ?? "?";
@@ -127,7 +127,7 @@ export interface WorkflowCommandOptions {
   getCwd?: () => string;
   /** Live manager accessor; preferred over a closed-over manager. */
   getManager?: () => WorkflowManager;
-  /** Standing effort mode; when high/ultra, `/workflows run` carries its directive too. */
+  /** Standing effort mode; `/workflows run` uses it when no per-run modifier is given. */
   effort?: EffortState;
 }
 
@@ -152,7 +152,7 @@ export function registerWorkflowCommands(
 
   pi.registerCommand("workflows", {
     description:
-      "Manage workflow runs — no args (opens navigator) | run <prompt> | status/stop/pause/resume <id> | rm <id> | save <name> [runId]",
+      "Manage workflow runs — no args (opens navigator) | run [off|high|ultra] <prompt> | status/stop/pause/resume <id> | rm <id> | save <name> [runId]",
     async handler(args: string, ctx: ExtensionCommandContext) {
       const manager = getManager();
       const parts = args.trim().split(/\s+/).filter(Boolean);
@@ -162,10 +162,14 @@ export function registerWorkflowCommands(
 
       switch (sub) {
         case "run": {
-          const prompt = args
+          const rest = args
             .trim()
             .slice(parts[0]?.length ?? 0)
             .trim();
+          const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+          const first = match?.[1]?.toLowerCase();
+          const modifier = first === "off" || first === "high" || first === "ultra" ? first : undefined;
+          const prompt = modifier ? (match?.[2] ?? "").trim() : rest;
           if (!prompt) {
             ctx.ui.notify(RUN_USAGE, "warning");
             return;
@@ -180,8 +184,8 @@ export function registerWorkflowCommands(
             // ignore — the forced directive is the real forcing primitive
           }
 
-          const effort = opts.effort;
-          const extra = effort && effort.level !== "off" ? effortDirective(effort.level) : undefined;
+          const level = modifier ?? opts.effort?.level ?? "off";
+          const extra = effortDirective(level);
           // `/workflows run` is an explicit, maximal-intent command — use the
           // forcing directive (no "if it's a question just answer" escape),
           // distinct from the heuristic keyword/effort arming.
