@@ -26,7 +26,8 @@ Every exact fact below is projected from the installed extension's capability co
 - `agentType`: string (optional; must come from provided context; dynamic reference: agent-types)
 - `timeoutMs`: number | null (optional; default: run timeout, finite ms in [1, 2^31-1]; null disables)
 - `retries`: number (optional; default: run retry count; finite values are floored and clamped to 0..3)
-- Constraint: recoverable failures return null after retries; nonrecoverable failures throw
+- Constraint: recoverable failures return null after retries at the runWorkflow layer; a WorkflowManager host with the default-on autoResumeAgentFailures pauses for same-run retry instead, while turning it off preserves null
+- Constraint: nonrecoverable failures throw
 - Constraint: schema noncompliance after bounded structured-output repair is nonrecoverable and bypasses agent retries
 - Constraint: per-agent retries override invocation retries; retries are floored and clamped to 0..3
 - Constraint: under the default prefix resume policy, resume replays only the longest unchanged prefix; the first miss and every later call execute live (see the resumeMode tool input)

@@ -28,7 +28,12 @@ import { resolveBuiltinWebFallbacks } from "./web-tools.js";
 export type { AgentUsage } from "./agent-usage.js";
 
 import { applyToolPolicy } from "./agent-registry.js";
-import { classifyProviderLimit, WorkflowError, WorkflowErrorCode } from "./errors.js";
+import {
+  classifyAssistantDiagnosticFailure,
+  classifyProviderLimit,
+  WorkflowError,
+  WorkflowErrorCode,
+} from "./errors.js";
 import {
   canonicalModelSpec,
   formatModelSpecWithThinking,
@@ -159,6 +164,23 @@ function throwIfAssistantError(messages: unknown[], label?: string): void {
     });
   }
   if (err?.stopReason !== "error") return;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i] as Partial<AssistantMessage> | undefined;
+    if (message?.role !== "assistant") continue;
+    const diagnostics = Array.isArray(message.diagnostics) ? [...message.diagnostics].reverse() : [];
+    for (const diagnostic of diagnostics) {
+      const connection = classifyAssistantDiagnosticFailure(diagnostic);
+      if (connection) {
+        const error = diagnostic?.error as { message?: unknown } | undefined;
+        throw new WorkflowError(
+          (typeof error?.message === "string" && error.message) || err.errorMessage || "Provider connection failed",
+          WorkflowErrorCode.AGENT_CONNECTION_FAILURE,
+          { recoverable: true, agentLabel: label, details: { code: connection.code } },
+        );
+      }
+    }
+    break;
+  }
   throw new WorkflowError(
     err.errorMessage || "Provider ended the assistant turn with an error",
     WorkflowErrorCode.AGENT_EXECUTION_ERROR,
