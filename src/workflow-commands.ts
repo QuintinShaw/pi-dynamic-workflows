@@ -17,7 +17,7 @@ import { resumePreview } from "./resume-preview.js";
 import { type PersistedRunState, sanitizeResumeMode } from "./run-persistence.js";
 import { runSummary } from "./run-record-store.js";
 import { registerSavedWorkflow, savedWorkflowCommandAvailability } from "./saved-commands.js";
-import { buildForcedWorkflowPrompt, WORKFLOW_TOOL_NAME } from "./workflow-editor.js";
+import { armForcedWorkflowTurn, buildForcedWorkflowPrompt, WORKFLOW_TOOL_NAME } from "./workflow-editor.js";
 import type { WorkflowManager } from "./workflow-manager.js";
 import type { WorkflowStorage } from "./workflow-saved.js";
 import { openWorkflowNavigator } from "./workflow-ui.js";
@@ -186,11 +186,22 @@ export function registerWorkflowCommands(
 
           const level = modifier ?? opts.effort?.level ?? "off";
           const extra = effortDirective(level);
-          // `/workflows run` is an explicit, maximal-intent command — use the
-          // forcing directive (no "if it's a question just answer" escape),
-          // distinct from the heuristic keyword/effort arming.
-          const armed = buildForcedWorkflowPrompt(prompt, extra);
           ctx.ui.notify(`Running workflow: ${prompt.slice(0, 60)}${prompt.length > 60 ? "…" : ""}`, "info");
+          // Prefer the normal user-message path: the prompt becomes the real
+          // session title, while before_agent_start restores the visible
+          // workflow-run chat message carrying the explicit instruction.
+          if (typeof pi.sendUserMessage === "function") {
+            const cancelForcedArm = armForcedWorkflowTurn(pi, prompt, buildForcedWorkflowPrompt(prompt, extra));
+            try {
+              await pi.sendUserMessage(prompt, { deliverAs: "followUp", expandPromptTemplates: false });
+            } catch {
+              cancelForcedArm();
+              ctx.ui.notify("Could not start the workflow turn.", "error");
+            }
+            return;
+          }
+          // Compatibility fallback for older hosts without sendUserMessage.
+          const armed = buildForcedWorkflowPrompt(prompt, extra);
           try {
             await pi.sendMessage(
               { customType: "workflow-run", content: armed, display: true },

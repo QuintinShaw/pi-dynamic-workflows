@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { type ExtensionAPI, type ExtensionUIContext, initTheme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
@@ -9,6 +12,12 @@ import { parseWorkflowScript } from "../src/workflow.js";
 import type { ManagedRun, WorkflowManager } from "../src/workflow-manager.js";
 import type { SavedWorkflow, WorkflowStorage } from "../src/workflow-saved.js";
 import {
+  getWorkflowProjectSettingsPath,
+  getWorkflowSettingsPath,
+  loadWorkflowSettings,
+  saveWorkflowSettings,
+} from "../src/workflow-settings.js";
+import {
   keyToAction,
   NavigatorModel,
   NavigatorState,
@@ -16,6 +25,7 @@ import {
   renderNavigator,
   safeInputText,
 } from "../src/workflow-ui.js";
+import { withFakeHomeAsync } from "./helpers/fake-home.js";
 
 /** Fake manager exposing one running run with two phases. */
 function fakeManager(): Pick<WorkflowManager, "listRuns" | "getRun"> {
@@ -628,6 +638,13 @@ test("keyToAction maps keys per view and itemKind", () => {
   // 'p' and 'r' unchanged
   assert.deepEqual(keyToAction("p", "runs"), { type: "pause" });
   assert.deepEqual(keyToAction("r", "runs"), { type: "restart" });
+
+  // 'c' toggles child-session persistence in the runs view only
+  assert.deepEqual(keyToAction("c", "runs"), { type: "togglePersistAgentSessions" });
+  assert.deepEqual(keyToAction("c", "runs", "saved"), { type: "togglePersistAgentSessions" });
+  for (const kind of ["phases", "agents", "detail", "savedDetail"] as const) {
+    assert.deepEqual(keyToAction("c", kind), { type: "none" });
+  }
 });
 
 test("renderNavigator shows runs view with selected row and footer hint", () => {
@@ -639,6 +656,14 @@ test("renderNavigator shows runs view with selected row and footer hint", () => 
   assert.match(text, /❯ ◆ audit/);
   assert.match(text, /2\/3 · 150 tok · 900 cached/);
   assert.match(text, /enter open/);
+});
+
+test("renderNavigator shows child-session persistence state in the runs footer", () => {
+  const off = new NavigatorModel(fakeManager());
+  assert.match(renderNavigator(new NavigatorState(), off, 160).join("\n"), /c agent sessions:off/);
+
+  const on = new NavigatorModel({ ...fakeManager(), getPersistAgentSessions: () => true });
+  assert.match(renderNavigator(new NavigatorState(), on, 160).join("\n"), /c agent sessions:on/);
 });
 
 test("renderNavigator shows empty hint when no runs", () => {
@@ -1144,6 +1169,152 @@ function fakeUiCapturingComponent(): {
   } as unknown as ExtensionUIContext;
   return { ui, notifications, getComponent: () => capturedComponent };
 }
+
+test("navigator c toggles persistAgentSessions on the live manager and saves settings", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-dw-ui-persist-"));
+  const cwd = join(dir, "project");
+  mkdirSync(cwd, { recursive: true });
+  const fakeHome = join(dir, "home");
+  try {
+    await withFakeHomeAsync(fakeHome, async () => {
+      saveWorkflowSettings({ keywordTriggerEnabled: true, defaultAgentRetries: 2 });
+      saveWorkflowSettings({ keywordTriggerEnabled: false }, { cwd, scope: "project" });
+
+      let enabled = false;
+      let staleSetCalls = 0;
+      const liveManager = {
+        on: () => {},
+        off: () => {},
+        listRuns: () => [],
+        getRun: () => undefined,
+        getPersistAgentSessions: () => enabled,
+        setPersistAgentSessions: (next: boolean) => {
+          enabled = next;
+        },
+        getCwd: () => cwd,
+      } as unknown as WorkflowManager;
+      const staleManager = {
+        on: () => {},
+        off: () => {},
+        listRuns: () => [],
+        getRun: () => undefined,
+        getPersistAgentSessions: () => false,
+        setPersistAgentSessions: () => {
+          staleSetCalls++;
+        },
+        getCwd: () => cwd,
+      } as unknown as WorkflowManager;
+      const { ui, notifications, getComponent } = fakeUiCapturingComponent();
+
+      openWorkflowNavigator({} as ExtensionAPI, staleManager, ui, { cwd, getManager: () => liveManager }).catch(
+        () => {},
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      const component = getComponent();
+      assert.ok(component, "openWorkflowNavigator should have produced a component");
+      assert.match(component.render(200).join("\n"), /c agent sessions:off/);
+
+      component.handleInput("c");
+      assert.equal(enabled, true);
+      assert.equal(staleSetCalls, 0);
+      assert.deepEqual(notifications, [{ message: "Agent session persistence enabled", type: "info" }]);
+      assert.match(component.render(200).join("\n"), /c agent sessions:on/);
+      assert.deepEqual(JSON.parse(readFileSync(getWorkflowSettingsPath(), "utf-8")), {
+        keywordTriggerEnabled: true,
+        defaultAgentRetries: 2,
+        persistAgentSessions: true,
+      });
+      assert.deepEqual(JSON.parse(readFileSync(getWorkflowProjectSettingsPath(cwd), "utf-8")), {
+        keywordTriggerEnabled: false,
+      });
+      assert.deepEqual(loadWorkflowSettings({ cwd }), {
+        keywordTriggerEnabled: false,
+        defaultAgentRetries: 2,
+        persistAgentSessions: true,
+      });
+
+      component.handleInput("c");
+      assert.equal(enabled, false);
+      assert.deepEqual(notifications[1], { message: "Agent session persistence disabled", type: "info" });
+      assert.match(component.render(200).join("\n"), /c agent sessions:off/);
+      assert.equal(loadWorkflowSettings({ cwd }).persistAgentSessions, false);
+      assert.deepEqual(JSON.parse(readFileSync(getWorkflowProjectSettingsPath(cwd), "utf-8")), {
+        keywordTriggerEnabled: false,
+      });
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("navigator c leaves manager and footer unchanged when saving settings fails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-dw-ui-persist-fail-"));
+  const fakeHomeFile = join(dir, "home-file");
+  writeFileSync(fakeHomeFile, "not a directory");
+  try {
+    await withFakeHomeAsync(fakeHomeFile, async () => {
+      let enabled = false;
+      let setCalls = 0;
+      const manager = {
+        on: () => {},
+        off: () => {},
+        listRuns: () => [],
+        getRun: () => undefined,
+        getPersistAgentSessions: () => enabled,
+        setPersistAgentSessions: (next: boolean) => {
+          enabled = next;
+          setCalls++;
+        },
+        getCwd: () => dir,
+      } as unknown as WorkflowManager;
+      const { ui, notifications, getComponent } = fakeUiCapturingComponent();
+
+      openWorkflowNavigator({} as ExtensionAPI, manager, ui, { cwd: dir }).catch(() => {});
+      await Promise.resolve();
+      await Promise.resolve();
+      const component = getComponent();
+      assert.ok(component, "openWorkflowNavigator should have produced a component");
+
+      component.handleInput("c");
+      assert.equal(enabled, false);
+      assert.equal(setCalls, 0);
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0]?.type, "error");
+      assert.match(notifications[0]?.message ?? "", /Workflow action failed/);
+      assert.match(component.render(200).join("\n"), /c agent sessions:off/);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("navigator c is ignored while editing a filter", async () => {
+  let setCalls = 0;
+  const manager = {
+    on: () => {},
+    off: () => {},
+    listRuns: () => [],
+    getRun: () => undefined,
+    getPersistAgentSessions: () => false,
+    setPersistAgentSessions: () => {
+      setCalls++;
+    },
+    getCwd: () => "/tmp",
+  } as unknown as WorkflowManager;
+  const { ui, notifications, getComponent } = fakeUiCapturingComponent();
+
+  openWorkflowNavigator({} as ExtensionAPI, manager, ui).catch(() => {});
+  await Promise.resolve();
+  await Promise.resolve();
+  const component = getComponent();
+  assert.ok(component, "openWorkflowNavigator should have produced a component");
+
+  component.handleInput("/");
+  component.handleInput("c");
+  assert.equal(setCalls, 0);
+  assert.equal(notifications.length, 0);
+});
 
 test("deleting a saved workflow whose storage.delete throws (e.g. EACCES) notifies an error instead of crashing the overlay (#330 audit follow-up)", async () => {
   const { ui, notifications, getComponent } = fakeUiCapturingComponent();

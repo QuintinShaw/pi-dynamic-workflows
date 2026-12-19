@@ -414,7 +414,8 @@ export interface WorkflowManagerOptions {
   providerMiddlewareExtensions?: string[];
   /**
    * Persist each subagent transcript as a real pi session file under the
-   * standard sessions directory. Default false (in-memory, discarded).
+   * standard sessions directory. Default true (set false for in-memory,
+   * discarded sessions).
    */
   persistAgentSessions?: boolean;
   /**
@@ -560,7 +561,7 @@ export class WorkflowManager extends EventEmitter {
     this.toolsets = options.toolsets;
     this.excludeSubagentTools = options.excludeSubagentTools;
     this.providerMiddlewareExtensions = options.providerMiddlewareExtensions;
-    this.persistAgentSessions = options.persistAgentSessions ?? false;
+    this.persistAgentSessions = options.persistAgentSessions ?? true;
     this.inheritMainModel = options.inheritMainModel ?? false;
     this.maxTerminalRunsInMemory = options.maxTerminalRunsInMemory ?? DEFAULT_MAX_TERMINAL_RUNS_IN_MEMORY;
     this.persistence = createRunPersistence(this.cwd);
@@ -589,6 +590,16 @@ export class WorkflowManager extends EventEmitter {
   /** Project cwd this manager was constructed for (persistence + agent tools). */
   getCwd(): string {
     return this.cwd;
+  }
+
+  /** Whether subsequent workflow agents persist full transcripts as Pi sessions. */
+  getPersistAgentSessions(): boolean {
+    return this.persistAgentSessions;
+  }
+
+  /** Toggle transcript persistence for subsequent runs and resumes. */
+  setPersistAgentSessions(enabled: boolean): void {
+    this.persistAgentSessions = enabled === true;
   }
 
   /**
@@ -698,7 +709,7 @@ export class WorkflowManager extends EventEmitter {
     this.toolsets = options.toolsets;
     this.excludeSubagentTools = options.excludeSubagentTools;
     this.providerMiddlewareExtensions = options.providerMiddlewareExtensions;
-    this.persistAgentSessions = options.persistAgentSessions ?? false;
+    this.persistAgentSessions = options.persistAgentSessions ?? true;
     this.inheritMainModel = options.inheritMainModel ?? false;
   }
 

@@ -826,7 +826,7 @@ describe("installWorkflowKeywordArming", () => {
     );
   });
 
-  it("still transforms effort-armed input when the keyword trigger is off", async () => {
+  it("injects effort arming transiently without transforming input when the keyword trigger is off", async () => {
     const mod = await load();
     const { createEffortState, effortDirective } = await import("../src/effort-command.js");
     const captured: Array<{ event: string; handler: (...args: unknown[]) => unknown }> = [];
@@ -853,26 +853,103 @@ describe("installWorkflowKeywordArming", () => {
 
     const text = "Please discuss workflows as a normal topic.";
     const inputHandler = captured.find((h) => h.event === "input")?.handler;
+    const beforeHandler = captured.find((h) => h.event === "before_agent_start")?.handler;
     assert.ok(inputHandler, "input handler should be registered");
+    assert.ok(beforeHandler, "before_agent_start handler should be registered");
     const result = inputHandler({ source: "interactive", text }, { hasUI: true });
+    assert.deepEqual(result, { action: "continue" }, "the persisted user message must stay untouched");
 
     // The effort path arms on ANY substantive message, so its directive also
     // carries the conversational-escape (skip the workflow on trivial turns) and
     // states the truthful "effort" opt-in reason (not "the word you typed").
     const effortExtra = [effortDirective("high"), mod.EFFORT_CONVERSATIONAL_ESCAPE].filter(Boolean).join(" ");
-    assert.deepEqual(result, {
-      action: "transform",
-      text: mod.buildArmedWorkflowPrompt(text, { reason: "effort", extraDirective: effortExtra }),
-    });
-    const transformed = (result as { text: string }).text;
-    assert.match(
-      transformed,
-      /skip the workflow and just respond directly/,
-      "effort path allows skipping the workflow",
-    );
-    assert.match(transformed, /standing effort mode armed this turn/i, "effort path states the truthful reason");
-    assert.ok(!/\bMUST\b/.test(transformed), "effort path must not force with MUST");
+    const directive = mod.buildArmedWorkflowDirective({ reason: "effort", extraDirective: effortExtra });
+    const sections: Record<string, string> = {};
+    const ret = beforeHandler({ prompt: text, systemPromptOptions: { sections } });
+    assert.equal(ret, undefined, "section-capable hosts get a section delta, not a prompt rewrite");
+    assert.equal(sections.pi_dynamic_workflows_armed, directive);
+    assert.match(directive, /skip the workflow and just respond directly/, "effort path allows skipping the workflow");
+    assert.match(directive, /standing effort mode armed this turn/i, "effort path states the truthful reason");
+    assert.ok(!/\bMUST\b/.test(directive), "effort path must not force with MUST");
     assert.ok(tools.includes(mod.WORKFLOW_TOOL_NAME), "effort mode should still add the workflow tool");
+
+    beforeHandler({ prompt: "a later ordinary prompt", systemPromptOptions: { sections } });
+    assert.equal(sections.pi_dynamic_workflows_armed, undefined, "the directive is one-shot");
+  });
+
+  it("falls back to appending an effort directive to systemPrompt on hosts without sections", async () => {
+    const mod = await load();
+    const { createEffortState, effortDirective } = await import("../src/effort-command.js");
+    const captured: Array<{ event: string; handler: (...args: unknown[]) => unknown }> = [];
+    const effort = createEffortState();
+    effort.level = "ultra";
+    const pi = {
+      on: (event: string, handler: (...args: unknown[]) => unknown) => {
+        captured.push({ event, handler });
+      },
+      registerCommand: () => {},
+      getActiveTools: () => ["bash"],
+      setActiveTools: () => {},
+    } as unknown as ExtensionAPI;
+    mod.installWorkflowKeywordArming(pi, effort, testSettingsOptions());
+    const text = "Please audit the auth module thoroughly.";
+    captured.find((h) => h.event === "input")?.handler({ source: "interactive", text }, { hasUI: true });
+    const result = captured
+      .find((h) => h.event === "before_agent_start")
+      ?.handler({ prompt: text, systemPrompt: "BASE", systemPromptOptions: { cwd: "/" } }) as {
+      systemPrompt: string;
+    };
+    const expected = mod.buildArmedWorkflowDirective({
+      reason: "effort",
+      extraDirective: [effortDirective("ultra"), mod.EFFORT_CONVERSATIONAL_ESCAPE].filter(Boolean).join(" "),
+    });
+    assert.equal(result.systemPrompt, `BASE\n\n${expected}`);
+  });
+
+  it("consumes and clears forced workflow chat messages FIFO without leaking to other prompts", async () => {
+    const mod = await load();
+    const captured: Array<{ event: string; handler: (...args: unknown[]) => unknown }> = [];
+    const pi = {
+      on: (event: string, handler: (...args: unknown[]) => unknown) => {
+        captured.push({ event, handler });
+      },
+      registerCommand: () => {},
+      getActiveTools: () => [],
+      setActiveTools: () => {},
+    } as unknown as ExtensionAPI;
+    mod.installWorkflowKeywordArming(pi, undefined, testSettingsOptions());
+    const before = captured.find((h) => h.event === "before_agent_start")?.handler;
+    assert.ok(before);
+
+    mod.armForcedWorkflowTurn(pi, "same", mod.buildForcedWorkflowPrompt("same", "first"));
+    mod.armForcedWorkflowTurn(pi, "same", mod.buildForcedWorkflowPrompt("same", "second"));
+    const sections: Record<string, string> = { earlier_extension: "KEEP_EARLIER" };
+    assert.deepEqual(before({ prompt: "same", systemPromptOptions: { sections } }), {
+      message: {
+        customType: "workflow-run",
+        content: mod.buildForcedWorkflowPrompt("same", "first"),
+        display: true,
+      },
+    });
+    assert.deepEqual(sections, { earlier_extension: "KEEP_EARLIER" }, "forced turns never use a system section");
+    assert.equal(
+      (before({ prompt: "same", systemPromptOptions: { sections } }) as { message?: { content?: string } }).message
+        ?.content,
+      mod.buildForcedWorkflowPrompt("same", "second"),
+    );
+    assert.equal(before({ prompt: "same", systemPromptOptions: { sections } }), undefined);
+
+    const cancel = mod.armForcedWorkflowTurn(pi, "cancelled", mod.buildForcedWorkflowPrompt("cancelled", "nope"));
+    cancel();
+    assert.equal(before({ prompt: "cancelled", systemPromptOptions: { sections } }), undefined);
+
+    mod.armForcedWorkflowTurn(pi, "queued", mod.buildForcedWorkflowPrompt("queued", "stale"));
+    assert.equal(before({ prompt: "other prompt", systemPromptOptions: { sections } }), undefined);
+    assert.equal(
+      before({ prompt: "queued", systemPromptOptions: { sections } }),
+      undefined,
+      "stale forced arms clear on mismatch",
+    );
   });
 
   it("restores original tools on turn_end after a triggered turn", async () => {

@@ -164,7 +164,9 @@ export type {
 export { createWorkflowControlTool } from "./workflow-control-tool.js";
 export {
   type ArmReason,
+  armForcedWorkflowTurn,
   buildArmedWorkflowPrompt,
+  buildForcedWorkflowDirective,
   buildForcedWorkflowPrompt,
   endsWithTrigger,
   hasTrigger,

@@ -6,7 +6,7 @@
  *        ◀── (saved items in runs view) ──enter──▶ saved detail
  *
  * Keys: ↑/↓ (or j/k) select · enter/→ drill in · esc/← back (esc at top closes)
- *       On runs: p pause · x stop · r restart · s save · q quit
+ *       On runs: p pause · x stop · r restart · s save · c agent sessions · q quit
  *       On saved: x delete · q quit
  *
  * The state machine and line rendering are pure and unit-tested; the pi-tui
@@ -37,6 +37,7 @@ import {
   savedWorkflowRevision,
   type WorkflowStorage,
 } from "./workflow-saved.js";
+import { saveWorkflowSettings } from "./workflow-settings.js";
 import { claimWorkflowsWebCard, createWorkflowsWebCard } from "./workflow-web-card.js";
 
 const STATUS_ICON: Record<string, string> = {
@@ -209,6 +210,10 @@ export function shortModel(model: string | undefined): string | undefined {
   return slash > 0 ? m.slice(slash + 1) : m;
 }
 
+type NavigatorModelManager = Pick<WorkflowManager, "listRuns" | "getRun"> & {
+  getPersistAgentSessions?: () => boolean;
+};
+
 /** Reads run/phase/agent data from the manager, preferring live snapshots. */
 export class NavigatorModel {
   private frameDepth = 0;
@@ -219,12 +224,17 @@ export class NavigatorModel {
   private readonly getStorage: () => Pick<WorkflowStorage, "list" | "delete" | "rename"> | undefined;
 
   constructor(
-    private readonly manager: Pick<WorkflowManager, "listRuns" | "getRun">,
+    private readonly manager: NavigatorModelManager,
     storage?:
       | Pick<WorkflowStorage, "list" | "delete" | "rename">
       | (() => Pick<WorkflowStorage, "list" | "delete" | "rename"> | undefined),
   ) {
     this.getStorage = typeof storage === "function" ? storage : () => storage;
+  }
+
+  /** Current child-session persistence setting for subsequent runs and resumes. */
+  persistAgentSessions(): boolean {
+    return this.manager.getPersistAgentSessions?.() === true;
   }
 
   /** Share persisted data across all model lookups performed by one render. */
@@ -1771,6 +1781,7 @@ function footerHint(
       } else if (item?.kind === "saved") {
         parts.push("r rename", "x delete");
       }
+      parts.push(`c agent sessions:${model.persistAgentSessions() ? "on" : "off"}`);
       parts.push("q quit");
       break;
     }
@@ -1877,6 +1888,7 @@ export type NavAction =
   | { type: "stop" }
   | { type: "restart" }
   | { type: "save" }
+  | { type: "togglePersistAgentSessions" }
   | { type: "deleteSaved" }
   | { type: "filter" }
   | { type: "rename" }
@@ -1938,6 +1950,8 @@ export function keyToAction(keyId: string | undefined, kind: ViewKind, itemKind?
     case "s":
       if (itemKind === "saved") return { type: "none" };
       return { type: "save" };
+    case "c":
+      return kind === "runs" ? { type: "togglePersistAgentSessions" } : { type: "none" };
     default:
       return { type: "none" };
   }
@@ -1980,6 +1994,8 @@ export interface NavigatorActions {
   stop(runId: string): void;
   restart(runId: string): void;
   save(runId: string): void;
+  /** Flip child-agent session persistence for subsequent runs/resumes. */
+  togglePersistAgentSessions(): void;
   /** True when the saved workflow was deleted. */
   deleteSaved(workflow: SavedWorkflow): boolean;
   /** The renamed workflow, or undefined when nothing was renamed. */
@@ -2003,6 +2019,7 @@ function createNavigatorActions(
       () => getStorage()?.load(saved.name) != null,
       () => getStorage()?.load(saved.name),
     );
+  const getLiveManager = () => opts.getManager?.() ?? manager;
   const runStatus = (runId: string) => model.runs().find((candidate) => candidate.runId === runId)?.status;
   return {
     pause(runId) {
@@ -2068,6 +2085,13 @@ function createNavigatorActions(
         }
       }
     },
+    togglePersistAgentSessions() {
+      const liveManager = getLiveManager();
+      const next = !liveManager.getPersistAgentSessions();
+      saveWorkflowSettings({ persistAgentSessions: next });
+      liveManager.setPersistAgentSessions(next);
+      ui.notify(`Agent session persistence ${next ? "enabled" : "disabled"}`, "info");
+    },
     deleteSaved(workflow) {
       const result = model.deleteSaved(workflow);
       if (result.ok) ui.notify(`Deleted /${workflow.name}`, "info");
@@ -2112,7 +2136,17 @@ export function openWorkflowNavigator(
   ui: ExtensionUIContext,
   opts: NavigatorOptions = {},
 ): Promise<void> {
-  const model = new NavigatorModel(manager, () => opts.getStorage?.() ?? opts.storage);
+  const getLiveManager = () => opts.getManager?.() ?? manager;
+  const model = new NavigatorModel(
+    {
+      listRuns: () => getLiveManager().listRuns(),
+      getRun: (runId) => getLiveManager().getRun(runId),
+      getPersistAgentSessions: () =>
+        (getLiveManager() as Partial<Pick<WorkflowManager, "getPersistAgentSessions">>).getPersistAgentSessions?.() ===
+        true,
+    },
+    () => opts.getStorage?.() ?? opts.storage,
+  );
   const state = new NavigatorState();
   const actions = createNavigatorActions(pi, manager, model, ui, opts);
 
@@ -2313,6 +2347,9 @@ export function openWorkflowNavigator(
               else ui.notify("No saved run script to save", "warning");
               break;
             }
+            case "togglePersistAgentSessions":
+              actions.togglePersistAgentSessions();
+              break;
             default:
               return;
           }

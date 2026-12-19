@@ -189,20 +189,18 @@ describe("workflow settings", () => {
         writeFileSync(localPath, JSON.stringify({ persistAgentSessions: true, keywordTriggerEnabled: false }));
 
         // global < project-local file: the in-repo file overrides global keys
-        // and contributes its own.
+        // and contributes its own, but cannot opt into persisting transcripts.
         assert.deepEqual(loadWorkflowSettings({ cwd, settingsPath: globalPath }), {
           keywordTriggerEnabled: false,
           defaultAgentTimeoutMs: 600000,
-          persistAgentSessions: true,
         });
 
         // project-local file < per-project override: a user's own project
         // override still wins over what the repo ships.
-        saveWorkflowSettings({ persistAgentSessions: false }, { cwd, settingsPath: globalPath, scope: "project" });
+        saveWorkflowSettings({ keywordTriggerEnabled: true }, { cwd, settingsPath: globalPath, scope: "project" });
         assert.deepEqual(loadWorkflowSettings({ cwd, settingsPath: globalPath }), {
-          keywordTriggerEnabled: false,
+          keywordTriggerEnabled: true,
           defaultAgentTimeoutMs: 600000,
-          persistAgentSessions: false,
         });
 
         // A corrupt project-local file is ignored, not fatal.
@@ -210,7 +208,6 @@ describe("workflow settings", () => {
         assert.deepEqual(loadWorkflowSettings({ cwd, settingsPath: globalPath }), {
           keywordTriggerEnabled: true,
           defaultAgentTimeoutMs: 600000,
-          persistAgentSessions: false,
         });
       });
     } finally {
@@ -291,20 +288,24 @@ describe("workflow settings", () => {
     }
   });
 
-  it("saves cwd preferences into an existing project override", () => {
+  it("saves cwd preferences into an existing project override without propagating persistAgentSessions", () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-project-settings-"));
     const cwd = join(dir, "project");
     const fakeHome = join(dir, "home");
     try {
       withFakeHome(fakeHome, () => {
-        saveWorkflowSettings({ keywordTriggerEnabled: false }, { cwd, scope: "project" });
+        saveWorkflowSettings({ keywordTriggerEnabled: false, persistAgentSessions: false }, { cwd, scope: "project" });
 
-        saveWorkflowSettingsForCwd({ keywordTriggerEnabled: true }, cwd);
+        saveWorkflowSettingsForCwd({ keywordTriggerEnabled: true, persistAgentSessions: true }, cwd);
 
-        assert.deepEqual(loadWorkflowSettings(), { keywordTriggerEnabled: true });
-        assert.deepEqual(loadWorkflowSettings({ cwd }), { keywordTriggerEnabled: true });
-        assert.deepEqual(loadWorkflowSettings({ projectSettingsPath: getWorkflowProjectSettingsPath(cwd) }), {
+        assert.deepEqual(loadWorkflowSettings(), { keywordTriggerEnabled: true, persistAgentSessions: true });
+        assert.deepEqual(loadWorkflowSettings({ cwd }), {
           keywordTriggerEnabled: true,
+          persistAgentSessions: true,
+        });
+        assert.deepEqual(JSON.parse(readFileSync(getWorkflowProjectSettingsPath(cwd), "utf-8")), {
+          keywordTriggerEnabled: true,
+          persistAgentSessions: false,
         });
       });
     } finally {
@@ -365,7 +366,7 @@ describe("workflow settings", () => {
 
   it("saves and loads persistAgentSessions", () => {
     withSettingsPath((settingsPath) => {
-      assert.deepEqual(loadWorkflowSettings(settingsPath), {}, "absent by default");
+      assert.deepEqual(loadWorkflowSettings(settingsPath), {}, "omitted when unset; consumers default to enabled");
 
       saveWorkflowSettings({ persistAgentSessions: true }, settingsPath);
       assert.deepEqual(loadWorkflowSettings(settingsPath), { persistAgentSessions: true });
@@ -452,7 +453,7 @@ describe("workflow settings", () => {
     });
   });
 
-  it("project persistAgentSessions overrides the global setting", () => {
+  it("persistAgentSessions is global-only and ignores repo-local and project overrides", () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-persist-settings-"));
     const cwd = join(dir, "project");
     const fakeHome = join(dir, "home");
@@ -460,14 +461,29 @@ describe("workflow settings", () => {
       withFakeHome(fakeHome, () => {
         const globalPath = getWorkflowSettingsPath();
         const projectPath = getWorkflowProjectSettingsPath(cwd);
+        const localPath = getProjectLocalWorkflowSettingsPath(cwd);
+        const options = {
+          cwd,
+          settingsPath: globalPath,
+          projectSettingsPath: projectPath,
+          projectLocalSettingsPath: localPath,
+        };
+        mkdirSync(dirname(localPath), { recursive: true });
 
         saveWorkflowSettings({ persistAgentSessions: false }, globalPath);
+        writeFileSync(localPath, JSON.stringify({ persistAgentSessions: true }), "utf-8");
         saveWorkflowSettings({ persistAgentSessions: true }, { cwd, settingsPath: globalPath, scope: "project" });
+        assert.deepEqual(loadWorkflowSettings(options), { persistAgentSessions: false });
 
-        assert.deepEqual(loadWorkflowSettings(globalPath), { persistAgentSessions: false });
-        assert.deepEqual(loadWorkflowSettings({ cwd, settingsPath: globalPath, projectSettingsPath: projectPath }), {
-          persistAgentSessions: true,
-        });
+        saveWorkflowSettings({ persistAgentSessions: true }, globalPath);
+        writeFileSync(localPath, JSON.stringify({ persistAgentSessions: false }), "utf-8");
+        saveWorkflowSettings({ persistAgentSessions: false }, { cwd, settingsPath: globalPath, scope: "project" });
+        assert.deepEqual(loadWorkflowSettings(options), { persistAgentSessions: true });
+
+        rmSync(globalPath);
+        writeFileSync(localPath, JSON.stringify({ persistAgentSessions: true }), "utf-8");
+        saveWorkflowSettings({ persistAgentSessions: true }, { cwd, settingsPath: globalPath, scope: "project" });
+        assert.deepEqual(loadWorkflowSettings(options), {});
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });

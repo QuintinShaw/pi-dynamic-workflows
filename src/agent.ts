@@ -399,9 +399,9 @@ export interface WorkflowAgentOptions {
   parentSessionFile?: string;
   /**
    * Persist each subagent transcript as a real pi session file under the
-   * standard sessions directory (keyed by the runner's project cwd), instead
-   * of the default in-memory session that is discarded when the run ends.
-   * Default: false (current behavior).
+   * standard sessions directory (keyed by the runner's project cwd). Set false
+   * to use an in-memory session that is discarded when the run ends.
+   * Default: true.
    */
   persistAgentSessions?: boolean;
 }
@@ -879,7 +879,7 @@ export class WorkflowAgent {
       ),
     ];
     this.sessionOptions = options.session ?? {};
-    this.persistAgentSessions = options.persistAgentSessions ?? false;
+    this.persistAgentSessions = options.persistAgentSessions ?? true;
     this.instructions = options.instructions;
     this.mainModel = options.mainModel;
     this.inheritMainModel = options.inheritMainModel ?? false;
