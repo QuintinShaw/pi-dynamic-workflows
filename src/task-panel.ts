@@ -33,6 +33,7 @@ import {
   type WorkflowAgentSnapshot,
   type WorkflowSnapshot,
 } from "./display.js";
+import { extractProviderErrorMessage, formatInsufficientBalanceDetail } from "./errors.js";
 import type { PendingDeliveryMarker, PersistedRunState } from "./run-persistence.js";
 import { runSummary } from "./run-record-store.js";
 import type { ManagedRun, WorkflowManager } from "./workflow-manager.js";
@@ -685,6 +686,16 @@ function persistRunPending(manager: WorkflowManager, run: ManagedRun): boolean {
     // minimal marker-bearing record; the subsequent manager write overwrites.
     const persistence = manager.getPersistence?.();
     if (!persistence) return true;
+    const previewState = persistence.loadPreview?.(run.runId);
+    if (
+      previewState &&
+      run.pendingDelivery?.deliveryId &&
+      previewState.sessionId === run.sessionId &&
+      previewState.pendingDelivery?.deliveryId === run.pendingDelivery.deliveryId &&
+      previewState.pendingDelivery?.kind === run.pendingDelivery.kind
+    ) {
+      return true;
+    }
     if (persistence.updateMetadata?.(run.runId, { pendingDelivery: run.pendingDelivery, sessionId: run.sessionId }))
       return true;
     const existing = persistence.load(run.runId);
@@ -1305,6 +1316,8 @@ export function resumeResultDelivery(manager: WorkflowManager): void {
 // its own latest manager rather than a process-global one: multiple live pi
 // instances can interleave A/B/A installs, and each callback must stay scoped
 // to the instance that emitted it.
+const deliveredBalanceWallNotices = new Map<string, string>();
+
 export function installResultDelivery(
   pi: ExtensionAPI,
   manager: WorkflowManager,
@@ -1400,7 +1413,14 @@ export function installResultDelivery(
   if (m.__deliveryInstalled) return;
   m.__deliveryInstalled = true;
 
+  const clearBalanceNotice = ({ runId }: { runId: string }) => {
+    deliveredBalanceWallNotices.delete(runId);
+  };
+  manager.on("resumed", clearBalanceNotice);
+  manager.on("stopped", clearBalanceNotice);
+
   manager.on("complete", ({ runId }: { runId: string }) => {
+    deliveredBalanceWallNotices.delete(runId);
     const run = manager.getRun(runId);
     // Only background/resumed runs are delivered: a foreground (sync) run already
     // returns its result inline as the tool result, so re-delivering would dup it.
@@ -1418,16 +1438,17 @@ export function installResultDelivery(
   });
 
   manager.on("error", ({ runId, error }: { runId: string; error?: { message?: string } }) => {
+    deliveredBalanceWallNotices.delete(runId);
     const run = manager.getRun(runId);
     if (!run?.background) return;
     const text = `✗ Background workflow ${runId} failed: ${error?.message ?? "unknown error"}`;
     routeBackgroundDelivery(manager, run, { kind: "text", text }, text);
   });
 
-  // A provider usage/quota limit checkpoints the run as paused (not failed): tell the
-  // user it is resumable once their budget refills, rather than letting it look dead.
-  // Manual pause() also emits "paused" but with no reason — guard so only the
-  // usage-limit case delivers a message.
+  // A provider usage/quota limit or insufficient-balance wall checkpoints the run
+  // as paused (not failed): tell the user what happened and how to resume.
+  // Manual pause() also emits "paused" without these reasons — guard so only
+  // usage_limit and insufficient_balance deliver a message.
   manager.on(
     "paused",
     ({
@@ -1435,17 +1456,41 @@ export function installResultDelivery(
       reason,
       error,
       resetHint,
+      model,
+      remedy,
     }: {
       runId: string;
       reason?: string;
-      error?: { message?: string };
+      error?: { message?: string; model?: string; remedy?: string };
       resetHint?: string;
+      model?: string;
+      remedy?: string;
     }) => {
-      if (reason !== "usage_limit") return;
+      if (reason !== "usage_limit" && reason !== "insufficient_balance") return;
       const run = manager.getRun(runId);
       if (!run?.background) return;
+      if (reason === "insufficient_balance") {
+        const route =
+          model ??
+          error?.model ??
+          [...(run.snapshot.agents ?? [])].reverse().find((a) => a.status === "error" && a.model)?.model;
+        const detail = formatInsufficientBalanceDetail({
+          message: error?.message,
+          remedy: remedy ?? error?.remedy,
+        });
+        const signature = `${route ?? ""}|${detail}`;
+        if (deliveredBalanceWallNotices.get(runId) === signature) return;
+        const where = route ? ` on ${route}` : "";
+        const text =
+          `⏸ Background workflow ${runId} paused (insufficient balance${where}): ${detail}. ` +
+          `Auto-resume is disabled — completed steps are saved; top up and run /workflows resume ${runId} once balance is restored.`;
+        deliveredBalanceWallNotices.set(runId, signature);
+        if (run.pendingDelivery?.kind === "text" && run.pendingDelivery.text === text) return;
+        routeBackgroundDelivery(manager, run, { kind: "text", text }, text);
+        return;
+      }
       const when = resetHint ? ` (${resetHint})` : "";
-      const cause = error?.message ?? "provider usage limit reached";
+      const cause = extractProviderErrorMessage(error?.message) ?? "provider usage limit reached";
       const text =
         `⏸ Background workflow ${runId} paused: ${cause}${when}. ` +
         `Completed steps are saved — run /workflows resume ${runId} once your usage limit resets.`;
@@ -1467,6 +1512,7 @@ export function _resetDeliveryRegistriesForTests(): void {
   for (const retry of deliveryRetries.values()) if (retry.timer) clearTimeout(retry.timer);
   deliveryRetries.clear();
   deliveredAwaitingClear.clear();
+  deliveredBalanceWallNotices.clear();
   // Never reuse tokens: old finalizers may still be draining after test cleanup.
   probedSessionIds.clear();
   deliveryState.senderVersions.clear();

@@ -1017,3 +1017,40 @@ return await agent('x', { label: 'solo' })`;
     assert.doesNotMatch(draw(true), /no usable results/, "a partial frame shows no completion diagnostics");
   }),
 );
+
+test(
+  "workflow tool: foreground 402 insufficient balance names route and top-up remedy cleanly",
+  withToolTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run() {
+          throw new WorkflowError(
+            '402 {"type":"error","error":{"type":"invalid_request_error","message":"Insufficient balance. Top up at https://opencode.ai/console/billing?credits=1."}}',
+            WorkflowErrorCode.PROVIDER_INSUFFICIENT_BALANCE,
+            {
+              recoverable: false,
+              model: "opencode-go/qwen3.7-plus",
+              remedy: "Top up at https://opencode.ai/console/billing?credits=1",
+            },
+          );
+        },
+      },
+    });
+    const tool = createWorkflowTool({ cwd, manager });
+    const script = `export const meta = { name: 'fg_402', description: 'fg 402' }
+return await agent('x', { label: 'key-test' })`;
+    await assert.rejects(
+      () => tool.execute("fg402", { script, background: false }, undefined, undefined, undefined),
+      (err: unknown) => {
+        const e = err as { code?: string; message?: string; model?: string; remedy?: string };
+        assert.equal(e.code, WorkflowErrorCode.PROVIDER_INSUFFICIENT_BALANCE);
+        assert.equal(e.model, "opencode-go/qwen3.7-plus");
+        assert.match(e.message ?? "", /opencode-go\/qwen3\.7-plus/);
+        assert.match(e.message ?? "", /https:\/\/opencode\.ai\/console\/billing\?credits=1/);
+        assert.match(e.message ?? "", /Auto-resume is disabled/);
+        return true;
+      },
+    );
+  }),
+);

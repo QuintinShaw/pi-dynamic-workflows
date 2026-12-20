@@ -157,6 +157,46 @@ describe("lastAssistantError / throwIfProviderLimit", () => {
     );
   });
 
+  it("throws PROVIDER_INSUFFICIENT_BALANCE with model route and remedy on 402 / insufficient balance", () => {
+    const opencode402 =
+      '402 {"type":"error","error":{"type":"invalid_request_error","message":"Insufficient balance. Top up at https://opencode.ai/console/wrk_01KFNS9NNYXKM6MXNSBQXDKPXK/billing?credits=1."}}';
+    assert.throws(
+      () =>
+        throwIfProviderLimit(
+          [
+            {
+              role: "assistant",
+              content: [],
+              stopReason: "error",
+              errorMessage: opencode402,
+            },
+          ],
+          "key-test",
+          "opencode-go/qwen3.7-plus",
+        ),
+      (err: unknown) => {
+        const e = err as {
+          code?: string;
+          recoverable?: boolean;
+          agentLabel?: string;
+          model?: string;
+          remedy?: string;
+          resetHint?: string;
+        };
+        assert.equal(e.code, WorkflowErrorCode.PROVIDER_INSUFFICIENT_BALANCE);
+        assert.equal(e.recoverable, false);
+        assert.equal(e.agentLabel, "key-test");
+        assert.equal(e.model, "opencode-go/qwen3.7-plus");
+        assert.equal(
+          e.remedy,
+          "Top up at https://opencode.ai/console/wrk_01KFNS9NNYXKM6MXNSBQXDKPXK/billing?credits=1",
+        );
+        assert.equal(e.resetHint, undefined);
+        return true;
+      },
+    );
+  });
+
   it("does not throw for a successful turn whose text merely mentions 'rate limit'", () => {
     assert.doesNotThrow(() =>
       throwIfProviderLimit([

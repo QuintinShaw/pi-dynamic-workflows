@@ -15,7 +15,14 @@ import {
   type WorkflowAgentSnapshot,
   type WorkflowSnapshot,
 } from "./display.js";
-import { isProviderUsageLimit, WorkflowCheckpointSuspensionError, WorkflowError, WorkflowErrorCode } from "./errors.js";
+import {
+  isProviderInsufficientBalance,
+  isProviderPauseError,
+  isProviderUsageLimit,
+  WorkflowCheckpointSuspensionError,
+  WorkflowError,
+  WorkflowErrorCode,
+} from "./errors.js";
 import {
   agentHasNonTerminalStatus,
   createRunPersistence,
@@ -164,13 +171,13 @@ export interface ManagedRun {
    */
   externalAbort?: ExternalAbort;
   /**
-   * Provider limit that escaped the top-level workflow before any manager
-   * lifecycle control could race with runWorkflow's cooperative sibling drain.
+   * Provider limit or balance wall that escaped the top-level workflow before any
+   * manager lifecycle control could race with runWorkflow's cooperative sibling drain.
    * This preserves the true terminal cause if pause()/stop() arrives later.
    */
-  usageLimitEscapedBeforeLifecycleControl?: WorkflowError;
-  /** A provider-limit pause accepted as this run's durable pause reason. */
-  usageLimitPause?: WorkflowError;
+  providerPauseEscapedBeforeLifecycleControl?: WorkflowError;
+  /** A provider-limit or insufficient-balance pause accepted as this run's durable pause reason. */
+  providerPause?: WorkflowError;
   /**
    * The run's resolved hard token budget (per-run value, else the manager
    * default), fixed at run start and carried through resume() — a resumed run
@@ -1260,15 +1267,15 @@ export class WorkflowManager extends EventEmitter {
           progress();
         },
         onRunFatal: (error) => {
-          // Capture only provider limits that escaped BEFORE a manager lifecycle
-          // action. runWorkflow calls this before draining run-fatal siblings;
-          // a later pause()/stop() must not erase the quota checkpoint.
+          // Capture only provider limits/balance walls that escaped BEFORE a manager
+          // lifecycle action. runWorkflow calls this before draining run-fatal
+          // siblings; a later pause()/stop() must not erase the checkpoint.
           if (
-            isProviderUsageLimit(error) &&
+            isProviderPauseError(error) &&
             !managed.controller.signal.aborted &&
             managed.lifecycleControl === undefined
           ) {
-            managed.usageLimitEscapedBeforeLifecycleControl = error;
+            managed.providerPauseEscapedBeforeLifecycleControl = error;
           }
         },
         onTokenUsage: (usage) => {
@@ -1379,10 +1386,10 @@ export class WorkflowManager extends EventEmitter {
                 { recoverable: true },
               );
 
-      const escapedUsageLimit = managed.usageLimitEscapedBeforeLifecycleControl;
-      const usageLimitPaused =
-        isProviderUsageLimit(workflowError) &&
-        (escapedUsageLimit === workflowError ||
+      const escapedProviderPause = managed.providerPauseEscapedBeforeLifecycleControl;
+      const providerPaused =
+        isProviderPauseError(workflowError) &&
+        (escapedProviderPause === workflowError ||
           (!managed.controller.signal.aborted && managed.lifecycleControl === undefined));
       const lifecycleControlOwnsExecution =
         managed.lifecycleControl !== undefined &&
@@ -1391,24 +1398,24 @@ export class WorkflowManager extends EventEmitter {
         managed.externalAbort !== undefined && managed.controller.signal.reason === managed.externalAbort.abortReason;
       const lifecycleControlledAbort =
         workflowError.code === WorkflowErrorCode.WORKFLOW_ABORTED && lifecycleControlOwnsExecution;
-      const lateUsageLimitAfterLifecycleControl =
-        isProviderUsageLimit(workflowError) && lifecycleControlOwnsExecution && !usageLimitPaused;
+      const lateProviderPauseAfterLifecycleControl =
+        isProviderPauseError(workflowError) && lifecycleControlOwnsExecution && !providerPaused;
       const externalAbortError = externalAbortOwnsExecution
         ? new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, { recoverable: true })
         : undefined;
       const terminalError = externalAbortError ?? workflowError;
-      if (usageLimitPaused) {
-        // A provider limit that escaped before a later pause()/stop() remains a
-        // quota checkpoint. Preserve its reset hint and scheduler path instead
-        // of letting the later control reclassify it as an ordinary failure.
+      if (providerPaused) {
+        // A provider limit or balance wall that escaped before a later pause()/stop()
+        // remains a paused checkpoint. Preserve its pause reason, route, and hint/remedy
+        // instead of letting the later control reclassify it as an ordinary failure.
         managed.status = "paused";
-        managed.usageLimitPause = workflowError;
+        managed.providerPause = workflowError;
       } else if (externalAbortOwnsExecution) {
         // The host signal happened first. Its cancellation remains the terminal
         // cause; a non-cooperative agent's late provider/fatal/timeout result
         // must not turn the aborted run into a failure or quota checkpoint.
         managed.status = "aborted";
-      } else if (lifecycleControlledAbort || lateUsageLimitAfterLifecycleControl) {
+      } else if (lifecycleControlledAbort || lateProviderPauseAfterLifecycleControl) {
         // pause()/stop() already announced the requested state. Suppress only
         // their own AbortError, plus a provider result that arrived AFTER this
         // control cancelled the execution. The latter cannot revive a stop or
@@ -1425,14 +1432,24 @@ export class WorkflowManager extends EventEmitter {
       managed.error = terminalError;
       // Both branches gated via emitLive() (see its doc comment) — a stale
       // execution's "paused"/"error" is equally misleading once superseded.
-      if (usageLimitPaused) {
+      if (providerPaused) {
+        const pauseReason = isProviderInsufficientBalance(workflowError) ? "insufficient_balance" : "usage_limit";
+        const route =
+          workflowError.model ??
+          [...managed.snapshot.agents].reverse().find((a) => a.status === "error" && a.model)?.model;
         this.emitLive(managed, "paused", {
           runId: managed.runId,
-          reason: "usage_limit",
+          reason: pauseReason,
           error: workflowError,
-          resetHint: workflowError.resetHint,
+          resetHint: pauseReason === "usage_limit" ? workflowError.resetHint : undefined,
+          model: route,
+          remedy: pauseReason === "insufficient_balance" ? workflowError.remedy : undefined,
         });
-      } else if (!lifecycleControlledAbort && !lateUsageLimitAfterLifecycleControl && this.listenerCount("error") > 0) {
+      } else if (
+        !lifecycleControlledAbort &&
+        !lateProviderPauseAfterLifecycleControl &&
+        this.listenerCount("error") > 0
+      ) {
         // Guarded: EventEmitter throws on an unlistened "error" emit, which
         // would abort this catch block mid-way — skipping the final persist,
         // the lease release, and the real error rethrow below. Only the
@@ -1750,18 +1767,22 @@ export class WorkflowManager extends EventEmitter {
         agentRetries: managed.agentRetries,
         pauseReason:
           managed.status === "paused"
-            ? managed.usageLimitPause
-              ? // usageLimitPause is only ever set when the escaping error is
-                // genuinely PROVIDER_USAGE_LIMIT, so it is unambiguous and wins:
-                // a checkpoint in ANY status (waiting/resuming/consumed) must
-                // never mask it — coldStartRearm filters on this value.
-                "usage_limit"
+            ? managed.providerPause
+              ? isProviderInsufficientBalance(managed.providerPause)
+                ? // An insufficient-balance / 402 wall pauses once without auto-resume.
+                  "insufficient_balance"
+                : // providerPause with PROVIDER_USAGE_LIMIT is unambiguous and wins:
+                  // a checkpoint in ANY status (waiting/resuming/consumed) must
+                  // never mask it — coldStartRearm filters on this value.
+                  "usage_limit"
               : managed.checkpoint
                 ? "workflow_checkpoint"
                 : undefined
             : undefined,
         resetHint:
-          managed.status === "paused" && managed.usageLimitPause ? managed.usageLimitPause.resetHint : undefined,
+          managed.status === "paused" && managed.providerPause && isProviderUsageLimit(managed.providerPause)
+            ? managed.providerPause.resetHint
+            : undefined,
         phases: managed.snapshot.phases,
         currentPhase: managed.snapshot.currentPhase,
         phaseBudgets: managed.phaseBudgets,

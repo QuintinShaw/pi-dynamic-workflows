@@ -322,6 +322,9 @@ export class UsageLimitScheduler {
   // ---- event handlers -----------------------------------------------------
 
   private handlePaused(event: { runId?: string; reason?: string; resetHint?: string }): void {
+    // Only time-resetting "usage_limit" pauses auto-resume. An "insufficient_balance"
+    // / 402 pause is an account-state wall that cannot clear on a timer and stays
+    // paused until the operator tops up and resumes manually.
     if (this.disposed || !event?.runId || event.reason !== "usage_limit") return;
     const runId = event.runId;
 
@@ -376,6 +379,7 @@ export class UsageLimitScheduler {
   private coldStartRearm(): void {
     const runs = this.manager.listAllRuns();
     for (const run of runs) {
+      // Never re-arm "insufficient_balance", "workflow_checkpoint", or manual pauses.
       if (run.status !== "paused" || run.pauseReason !== "usage_limit") continue;
       if (run.autoResume === false) continue;
       if (this.state.has(run.runId)) continue;
