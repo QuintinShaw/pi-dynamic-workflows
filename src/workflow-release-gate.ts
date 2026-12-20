@@ -476,8 +476,9 @@ function validatePackage(root: string, publishableFiles: readonly string[]): Wor
 
 export function parseNpmPackFilePaths(output: string): string[] {
   const parsed: unknown = JSON.parse(output);
-  // npm 10 emits `[{ files }]`; npm 11 emits `{ files }`.
-  const record = Array.isArray(parsed) ? parsed[0] : parsed;
+  // npm 10 wraps the record in an array, npm 11 returns it directly, and npm 12 keys it by package name.
+  const result = Array.isArray(parsed) ? parsed[0] : parsed;
+  const record = isRecord(result) && Object.hasOwn(result, packageJson.name) ? result[packageJson.name] : result;
   if (!isRecord(record) || !Array.isArray(record.files)) {
     return [];
   }
