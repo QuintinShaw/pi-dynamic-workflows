@@ -22,6 +22,13 @@ test("npm pack parsing keeps only valid publishable file paths", () => {
   assert.deepEqual(parseNpmPackFilePaths(JSON.stringify({ files: [] })), []);
 });
 
+test("npm 12 pack parsing selects only this package from the keyed result", () => {
+  const other = { unrelated: { files: [{ path: "other.js" }] } };
+  const output = { ...other, [packageJson.name]: { files: [{ path: "README.md" }, { path: 1 }, null] } };
+  assert.deepEqual(parseNpmPackFilePaths(JSON.stringify(output)), ["README.md"]);
+  assert.deepEqual(parseNpmPackFilePaths(JSON.stringify(other)), []);
+});
+
 test("the published Pi extension forwards the host SDK to the compiled payload", () => {
   const [extensionPath] = packageJson.pi.extensions;
   assert.equal(extensionPath, "extensions/workflow.ts");
