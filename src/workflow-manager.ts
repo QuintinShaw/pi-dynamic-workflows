@@ -414,8 +414,7 @@ export interface WorkflowManagerOptions {
   providerMiddlewareExtensions?: string[];
   /**
    * Persist each subagent transcript as a real pi session file under the
-   * standard sessions directory. Default true (set false for in-memory,
-   * discarded sessions).
+   * standard sessions directory. Default false (in-memory, discarded).
    */
   persistAgentSessions?: boolean;
   /**
@@ -561,7 +560,7 @@ export class WorkflowManager extends EventEmitter {
     this.toolsets = options.toolsets;
     this.excludeSubagentTools = options.excludeSubagentTools;
     this.providerMiddlewareExtensions = options.providerMiddlewareExtensions;
-    this.persistAgentSessions = options.persistAgentSessions ?? true;
+    this.persistAgentSessions = options.persistAgentSessions ?? false;
     this.inheritMainModel = options.inheritMainModel ?? false;
     this.maxTerminalRunsInMemory = options.maxTerminalRunsInMemory ?? DEFAULT_MAX_TERMINAL_RUNS_IN_MEMORY;
     this.persistence = createRunPersistence(this.cwd);
@@ -709,7 +708,7 @@ export class WorkflowManager extends EventEmitter {
     this.toolsets = options.toolsets;
     this.excludeSubagentTools = options.excludeSubagentTools;
     this.providerMiddlewareExtensions = options.providerMiddlewareExtensions;
-    this.persistAgentSessions = options.persistAgentSessions ?? true;
+    this.persistAgentSessions = options.persistAgentSessions ?? false;
     this.inheritMainModel = options.inheritMainModel ?? false;
   }
 

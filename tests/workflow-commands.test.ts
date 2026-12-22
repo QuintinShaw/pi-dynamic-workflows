@@ -92,7 +92,10 @@ function harness(
   };
 
   registerWorkflowCommands(pi as unknown as ExtensionAPI, manager as unknown as WorkflowManager, commandOptions);
-  const ctx = { ui: { notify: (message: string, type?: string) => notified.push({ message, type }) } };
+  const ctx = {
+    isIdle: () => true,
+    ui: { notify: (message: string, type?: string) => notified.push({ message, type }) },
+  };
   const run = (args: string, ctxOverrides: Record<string, unknown> = {}) => {
     const handler = commands.get("workflows");
     if (!handler) throw new Error("command not registered");
@@ -205,6 +208,19 @@ test("/workflows run <prompt> sends a clean normal user message and restores a v
     "forced message is consumed once",
   );
   assert.equal(sections.pi_dynamic_workflows_armed, undefined);
+});
+
+test("/workflows run uses the self-contained custom message path while busy", async () => {
+  const effort = createEffortState();
+  effort.level = "ultra";
+  const h = harness({}, { effort });
+  await h.run("run high queued prompt", { isIdle: () => false });
+  assert.equal(h.userMessages.length, 0, "busy turns must not depend on the clean-message hook path");
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].customType, "workflow-run");
+  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("queued prompt", effortDirective("high")));
+  assert.equal(h.sent[0].options?.triggerTurn, true);
+  assert.equal(h.sent[0].options?.deliverAs, "followUp");
 });
 
 test("/workflows run notifies error when sendUserMessage rejects, does not fallback or retry", async () => {

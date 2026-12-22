@@ -37,10 +37,10 @@ export interface WorkflowSettings {
   /**
    * Persist each workflow subagent transcript as a real pi session file under
    * the standard sessions directory (~/.pi/agent/sessions/<encoded-cwd>/),
-   * keyed by the project cwd. Default true when omitted (set false to keep
-   * subagent sessions in-memory and rely only on the compacted history
-   * embedded in the run JSON). Only the user-global settings file controls
-   * this value; repo-local and external project overrides are ignored.
+   * keyed by the project cwd. Default false: subagent sessions stay in-memory
+   * and only the compacted history embedded in the run JSON survives. Only the
+   * user-global settings file controls this value; repo-local and external
+   * project overrides are ignored.
    */
   persistAgentSessions?: boolean;
   /**
@@ -139,6 +139,16 @@ export function loadWorkflowSettings(settingsPathOrOptions?: string | WorkflowSe
     ...projectLocalSettings,
     ...projectSettings,
   };
+}
+
+/** True when a project file has an old persistAgentSessions: false opt-out, which is now ignored. */
+export function hasIgnoredProjectPersistenceOptOut(settingsPathOrOptions?: string | WorkflowSettingsOptions): boolean {
+  const options = normalizeOptions(settingsPathOrOptions);
+  const projectLocalPath =
+    options.projectLocalSettingsPath ?? (options.cwd ? getProjectLocalWorkflowSettingsPath(options.cwd) : undefined);
+  const projectPath =
+    options.projectSettingsPath ?? (options.cwd ? getWorkflowProjectSettingsPath(options.cwd) : undefined);
+  return [projectLocalPath, projectPath].some((path) => path && readSettings(path).persistAgentSessions === false);
 }
 
 /** Merge known settings into the user-level settings file. */

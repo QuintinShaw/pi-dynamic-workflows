@@ -389,6 +389,7 @@ describe("installWorkflowKeywordArming", () => {
     assert.ok(events.includes("input"), 'should register "input" hook');
     assert.ok(events.includes("before_agent_start"), 'should register "before_agent_start" hook');
     assert.ok(events.includes("turn_end"), 'should register "turn_end" hook');
+    assert.ok(events.includes("agent_end"), 'should register "agent_end" hook');
     assert.ok(events.includes("session_start"), 'should register "session_start" hook');
     assert.ok(events.includes("session_shutdown"), 'should register "session_shutdown" hook');
   });
@@ -952,7 +953,7 @@ describe("installWorkflowKeywordArming", () => {
     );
   });
 
-  it("restores original tools on turn_end after a triggered turn", async () => {
+  it("restores original tools on agent_end after a triggered turn", async () => {
     const mod = await load();
     const captured: Array<{ event: string; handler: (...args: unknown[]) => unknown }> = [];
 
@@ -971,8 +972,10 @@ describe("installWorkflowKeywordArming", () => {
 
     const inputHandler = captured.find((c) => c.event === "input")?.handler;
     const turnEndHandler = captured.find((c) => c.event === "turn_end")?.handler;
+    const agentEndHandler = captured.find((c) => c.event === "agent_end")?.handler;
     assert.notEqual(inputHandler, undefined, "input handler should be registered");
     assert.notEqual(turnEndHandler, undefined, "turn_end handler should be registered");
+    assert.notEqual(agentEndHandler, undefined, "agent_end handler should be registered");
 
     const initialTools = ["bash", "read", "edit", "write"];
 
@@ -981,9 +984,11 @@ describe("installWorkflowKeywordArming", () => {
     assert.ok(currentTools.includes("workflow"), "workflow tool should be added");
     assert.ok(currentTools.length > initialTools.length, "tool set should be expanded");
 
-    // turn_end: restore to saved tools
+    // turn_end keeps tools for queued follow-ups; agent_end restores them.
     turnEndHandler?.();
-    assert.deepEqual(currentTools, initialTools, "tools should be restored after turn_end");
+    assert.ok(currentTools.includes("workflow"), "tools should remain available after turn_end");
+    agentEndHandler?.();
+    assert.deepEqual(currentTools, initialTools, "tools should be restored after agent_end");
   });
 
   it("does not add WORKFLOW_TOOL_NAME if already present", async () => {

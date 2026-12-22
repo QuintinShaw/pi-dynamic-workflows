@@ -3,10 +3,12 @@
  * contains the bounded word `workflow`/`workflows` (or a configured custom
  * trigger word), the following agent turn receives a one-shot system-prompt
  * directive authorizing the workflow tool. The explicit `/workflows run`
- * command instead restores a visible `workflow-run` chat message while keeping
- * the submitted prompt clean. The user's message is left intact. Detection is
- * purely textual (`event.text` on the `input` hook) — it does not depend on, or
- * own, the host's editor component.
+ * command restores a visible `workflow-run` message carrying the explicit
+ * instruction; on the idle path the submitted prompt stays clean and titles the
+ * session, while busy turns and older hosts send a self-contained
+ * `workflow-run` message. Keyword-trigger directives leave the user's message
+ * intact. Detection is purely textual (`event.text` on the `input` hook) — it
+ * does not depend on, or own, the host's editor component.
  */
 
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
@@ -62,9 +64,10 @@ interface ForcedArm {
   content: string;
 }
 
-// Forced turns are submitted through the normal user-message path, so their
-// visible workflow-run message is associated by exact prompt until
-// before_agent_start consumes it.
+// Idle forced turns registered via armForcedWorkflowTurn use the normal
+// user-message path, so their visible workflow-run message is associated by
+// exact prompt until before_agent_start consumes it. Busy turns and older hosts
+// bypass this queue and send a self-contained message.
 const forcedArmQueues = new WeakMap<ExtensionAPI, ForcedArm[]>();
 
 /**
@@ -173,13 +176,14 @@ export function buildArmedWorkflowDirective(opts: { reason?: ArmReason; extraDir
  * The directive for the explicit `/workflows run <prompt>` command. Unlike the
  * heuristic {@link buildArmedWorkflowPrompt}, `/workflows run` is a maximal-intent
  * command — the user typed a command whose whole purpose is to execute a workflow
- * now — so it does NOT get the "if it's a question, just answer" escape. It is
- * returned by `before_agent_start` as a visible `workflow-run` custom message
- * (see {@link buildForcedWorkflowPrompt}) while the persisted user prompt stays
- * clean. It still avoids the old MUST/ONLY forcing language (which caused
- * #88/#89) and still carries the #89 background/deliver-back reassurance so an
- * ending turn reads as expected. `extraDirective` (e.g. a standing effort-tier
- * nudge) is appended.
+ * now — so it does NOT get the "if it's a question, just answer" escape. On the
+ * idle path `before_agent_start` returns a visible `workflow-run` custom message
+ * built from it (see {@link buildForcedWorkflowPrompt}) while the persisted user
+ * prompt stays clean; busy turns and older hosts send that prompt+directive
+ * string directly as a self-contained custom message. It still avoids the old
+ * MUST/ONLY forcing language (which caused #88/#89) and still carries the #89
+ * background/deliver-back reassurance so an ending turn reads as expected.
+ * `extraDirective` (e.g. a standing effort-tier nudge) is appended.
  */
 export function buildForcedWorkflowDirective(extraDirective?: string): string {
   const lines = [
@@ -359,7 +363,7 @@ export function installWorkflowKeywordArming(
   const forcedQueue: ForcedArm[] = [];
   forcedArmQueues.set(pi, forcedQueue);
 
-  // Active tools saved while a turn is restricted to `workflow`; restored on turn_end.
+  // Active tools saved while a turn is restricted to `workflow`; restored on agent_end.
   let savedTools: string[] | undefined;
 
   // When keyword-armed at submit time, remember a one-shot directive for the
@@ -489,10 +493,15 @@ export function installWorkflowKeywordArming(
   pi.on("session_start", clearSessionArming);
   pi.on("session_shutdown", clearSessionArming);
 
-  // Restore the user's full tool set once the armed turn completes. Keep the
-  // workflow tool active while queued `/workflows run` follow-ups remain.
+  // The heuristic directive is one-shot per submitted prompt; tool
+  // restoration waits for agent_end so queued follow-up turns still see it.
   pi.on("turn_end", () => {
     pendingDirective = undefined;
+  });
+
+  // Restore after the whole agent run drains queued follow-ups (including a
+  // busy-triggered `/workflows run`). Keep the workflow tool active while forced arms remain.
+  pi.on("agent_end", () => {
     if (savedTools === undefined || forcedQueue.length > 0) return;
     const restore = savedTools;
     savedTools = undefined;

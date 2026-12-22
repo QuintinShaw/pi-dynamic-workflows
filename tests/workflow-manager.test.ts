@@ -5325,17 +5325,17 @@ test(
     assert.equal(manager.getPersistAgentSessions(), true);
 
     const defaulted = new WorkflowManager({ cwd, agent: fakeAgent() });
-    assert.equal(defaulted.getPersistAgentSessions(), true);
-    defaulted.setPersistAgentSessions(false);
     assert.equal(defaulted.getPersistAgentSessions(), false);
     defaulted.setPersistAgentSessions(true);
     assert.equal(defaulted.getPersistAgentSessions(), true);
-
     defaulted.setPersistAgentSessions(false);
-    defaulted.reconfigureAfterReload({});
-    assert.equal(defaulted.getPersistAgentSessions(), true, "reload defaults omitted persistence to on");
-    defaulted.reconfigureAfterReload({ persistAgentSessions: false });
     assert.equal(defaulted.getPersistAgentSessions(), false);
+
+    defaulted.setPersistAgentSessions(true);
+    defaulted.reconfigureAfterReload({});
+    assert.equal(defaulted.getPersistAgentSessions(), false, "reload defaults omitted persistence to off");
+    defaulted.reconfigureAfterReload({ persistAgentSessions: true });
+    assert.equal(defaulted.getPersistAgentSessions(), true);
 
     // The run still completes normally with the flag set (injected agent
     // runner, so no real session is created here).

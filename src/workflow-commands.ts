@@ -187,10 +187,10 @@ export function registerWorkflowCommands(
           const level = modifier ?? opts.effort?.level ?? "off";
           const extra = effortDirective(level);
           ctx.ui.notify(`Running workflow: ${prompt.slice(0, 60)}${prompt.length > 60 ? "…" : ""}`, "info");
-          // Prefer the normal user-message path: the prompt becomes the real
-          // session title, while before_agent_start restores the visible
-          // workflow-run chat message carrying the explicit instruction.
-          if (typeof pi.sendUserMessage === "function") {
+          // Prefer the normal user-message path when idle: the prompt becomes
+          // the real session title, while before_agent_start restores the
+          // visible workflow-run chat message carrying the explicit instruction.
+          if (typeof ctx.isIdle === "function" && ctx.isIdle() && typeof pi.sendUserMessage === "function") {
             const cancelForcedArm = armForcedWorkflowTurn(pi, prompt, buildForcedWorkflowPrompt(prompt, extra));
             try {
               await pi.sendUserMessage(prompt, { deliverAs: "followUp", expandPromptTemplates: false });
@@ -200,7 +200,8 @@ export function registerWorkflowCommands(
             }
             return;
           }
-          // Compatibility fallback for older hosts without sendUserMessage.
+          // Busy turns skip before_agent_start on newer hosts, and older hosts
+          // lack sendUserMessage. Keep the custom message self-contained there.
           const armed = buildForcedWorkflowPrompt(prompt, extra);
           try {
             await pi.sendMessage(

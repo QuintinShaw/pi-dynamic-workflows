@@ -8,6 +8,7 @@ import {
   getProjectLocalWorkflowSettingsPath,
   getWorkflowProjectSettingsPath,
   getWorkflowSettingsPath,
+  hasIgnoredProjectPersistenceOptOut,
   loadWorkflowSettings,
   saveWorkflowSettings,
   saveWorkflowSettingsForCwd,
@@ -451,6 +452,32 @@ describe("workflow settings", () => {
       writeFileSync(settingsPath, JSON.stringify({ deliveredResultMaxChars: "400" }), "utf-8");
       assert.deepEqual(loadWorkflowSettings(settingsPath), {});
     });
+  });
+
+  it("detects ignored project persistence opt-outs without rewriting project files", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-persist-detect-"));
+    const cwd = join(dir, "project");
+    const localPath = getProjectLocalWorkflowSettingsPath(cwd);
+    const projectPath = getWorkflowProjectSettingsPath(cwd);
+    const options = { cwd, projectLocalSettingsPath: localPath, projectSettingsPath: projectPath };
+    try {
+      mkdirSync(dirname(localPath), { recursive: true });
+      mkdirSync(dirname(projectPath), { recursive: true });
+
+      assert.equal(hasIgnoredProjectPersistenceOptOut(options), false);
+      writeFileSync(localPath, JSON.stringify({ persistAgentSessions: true, defaultEffort: "high" }), "utf-8");
+      assert.equal(hasIgnoredProjectPersistenceOptOut(options), false);
+      writeFileSync(localPath, JSON.stringify({ persistAgentSessions: false }), "utf-8");
+      assert.equal(hasIgnoredProjectPersistenceOptOut(options), true);
+      writeFileSync(projectPath, JSON.stringify({ persistAgentSessions: false }), "utf-8");
+      assert.equal(hasIgnoredProjectPersistenceOptOut(options), true);
+      writeFileSync(localPath, JSON.stringify({ persistAgentSessions: true }), "utf-8");
+      assert.equal(hasIgnoredProjectPersistenceOptOut(options), true);
+      writeFileSync(projectPath, JSON.stringify({ persistAgentSessions: true }), "utf-8");
+      assert.equal(hasIgnoredProjectPersistenceOptOut(options), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("persistAgentSessions is global-only and ignores repo-local and project overrides", () => {

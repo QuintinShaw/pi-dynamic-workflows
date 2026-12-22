@@ -30,7 +30,7 @@ import { _registerBoundSessionSendForTests, _resetDeliveryRegistriesForTests } f
 import { buildArmedWorkflowDirective, WORKFLOW_TOOL_NAME, type WorkflowModeState } from "../src/workflow-editor.js";
 import { WorkflowManager } from "../src/workflow-manager.js";
 import type { WorkflowProgress } from "../src/workflow-progress.js";
-import { saveWorkflowSettings } from "../src/workflow-settings.js";
+import { getProjectLocalWorkflowSettingsPath, saveWorkflowSettings } from "../src/workflow-settings.js";
 import { withFakeHomeAsync } from "./helpers/fake-home.js";
 
 // ---------------------------------------------------------------------------
@@ -106,7 +106,7 @@ function createDeferredHost() {
     activeTools,
     setCalls,
     resetTools: () => activeTools.splice(0, activeTools.length, "bash", "read", "tool_search"),
-    start: (cwd: string) =>
+    start: (cwd: string, ctxOverrides: Record<string, unknown> = {}) =>
       handlers.session_start[0](
         {},
         {
@@ -115,6 +115,7 @@ function createDeferredHost() {
           modelRegistry: {},
           sessionManager: { getSessionId: () => "session-deferred-lifecycle" },
           ui: { setWidget: () => {}, notify: () => {} },
+          ...ctxOverrides,
         },
       ),
     shutdown: (reason: string) => handlers.session_shutdown[0]({ reason }),
@@ -189,7 +190,7 @@ describe("installWorkflowKeywordArming - tool availability", () => {
     );
   });
 
-  it("should restore original tools on turn_end", async () => {
+  it("should restore original tools when the agent run ends", async () => {
     const { installWorkflowKeywordArming } = await import("../src/workflow-editor.js");
 
     // Add a bonus tool to simulate a plugin adding a tool
@@ -214,12 +215,19 @@ describe("installWorkflowKeywordArming - tool availability", () => {
       assert.ok(toolsWhenActive.includes(t), `"${t}" should be in active tools`);
     }
 
-    // Simulate turn_end
+    // turn_end keeps tools available for queued follow-up turns.
     const turnEndHandlers = mockPi.handlers.turn_end;
     assert.ok(turnEndHandlers, "turn_end handler should be registered");
     assert.equal(turnEndHandlers.length, 1);
 
     turnEndHandlers[0]();
+    assert.equal(mockPi.setActiveTools.mock.callCount(), 1, "turn_end must not restore tools yet");
+
+    const agentEndHandlers = mockPi.handlers.agent_end;
+    assert.ok(agentEndHandlers, "agent_end handler should be registered");
+    assert.equal(agentEndHandlers.length, 1);
+
+    agentEndHandlers[0]();
 
     // Verify original tools were restored exactly
     const restoredTools = mockPi.setActiveTools.mock.calls[1].arguments[0];
@@ -381,14 +389,19 @@ describe("installWorkflowKeywordArming - tool availability", () => {
     // setActiveTools should only have been called once (savedTools is already set)
     assert.equal(mockPi.setActiveTools.mock.callCount(), 1);
 
-    // turn_end restores
+    // turn_end leaves tools in place for queued follow-ups; agent_end restores once.
     const turnEndHandlers = mockPi.handlers.turn_end;
     turnEndHandlers[0]();
+    assert.equal(mockPi.setActiveTools.mock.callCount(), 1, "turn_end should not restore tools");
 
-    // Subsequent turn_end should NOT restore again (savedTools is now undefined)
+    const agentEndHandlers = mockPi.handlers.agent_end;
+    agentEndHandlers[0]();
+    assert.equal(mockPi.setActiveTools.mock.callCount(), 2);
+
+    // Subsequent agent_end should NOT restore again (savedTools is now undefined)
     mockPi.setActiveTools.mock.resetCalls();
-    turnEndHandlers[0]();
-    assert.equal(mockPi.setActiveTools.mock.callCount(), 0, "second turn_end should not call setActiveTools");
+    agentEndHandlers[0]();
+    assert.equal(mockPi.setActiveTools.mock.callCount(), 0, "second agent_end should not call setActiveTools");
   });
 
   it("should work with different keyword variations: 'workflow', 'workflows', 'WORKFLOW'", async () => {
@@ -1816,6 +1829,71 @@ return await agent("verify", {label: "check"});`;
       rmSync(fakeHome, { recursive: true, force: true });
     }
   });
+});
+
+it("shows a one-time migration notice once per process for ignored project persistence opt-outs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-dw-persist-notice-"));
+  try {
+    await withFakeHomeAsync(root, async () => {
+      const { default: installExtension, _resetLegacyPersistenceNoticeForTests } = await import(
+        "../src/pi-extension.js"
+      );
+      _resetLegacyPersistenceNoticeForTests();
+      try {
+        const seedOptOut = (cwd: string) => {
+          const localPath = getProjectLocalWorkflowSettingsPath(cwd);
+          mkdirSync(dirname(localPath), { recursive: true });
+          writeFileSync(localPath, JSON.stringify({ persistAgentSessions: false }), "utf-8");
+        };
+        const noUiCwd = join(root, "project-no-ui");
+        const cwd = join(root, "project");
+        const secondCwd = join(root, "project-two");
+        seedOptOut(noUiCwd);
+        seedOptOut(cwd);
+        seedOptOut(secondCwd);
+        saveWorkflowSettings({ persistAgentSessions: true });
+
+        const notifications: Array<{ message: string; type?: string }> = [];
+        const ui = {
+          setWidget: () => {},
+          notify: (message: string, type?: string) => notifications.push({ message, type }),
+        };
+
+        const noUiHost = createDeferredHost();
+        installExtension(noUiHost.pi);
+        noUiHost.start(noUiCwd, { hasUI: false, ui });
+        assert.equal(notifications.length, 0, "no-UI start must not emit a notice");
+
+        const firstHost = createDeferredHost();
+        installExtension(firstHost.pi);
+        firstHost.start(cwd, { hasUI: true, ui });
+        firstHost.start(cwd, { hasUI: true, ui });
+        assert.equal(
+          notifications.filter((entry) => /persistAgentSessions/.test(entry.message)).length,
+          1,
+          "the migration notice must appear once per process",
+        );
+        assert.equal(notifications[0].type, "warning");
+        assert.match(notifications[0].message, /will be saved because global persistAgentSessions is on/);
+        assert.match(notifications[0].message, /user-global settings or press c/);
+
+        const secondGenerationHost = createDeferredHost();
+        installExtension(secondGenerationHost.pi);
+        secondGenerationHost.start(secondCwd, { hasUI: true, ui });
+        assert.equal(
+          notifications.filter((entry) => /persistAgentSessions/.test(entry.message)).length,
+          1,
+          "a new extension generation must not repeat the process-wide notice",
+        );
+      } finally {
+        _resetLegacyPersistenceNoticeForTests();
+      }
+    });
+  } finally {
+    discardWorkflowRuntime();
+    _resetDeliveryRegistriesForTests();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 describe("sessionFileCwd (read-only header probe)", () => {

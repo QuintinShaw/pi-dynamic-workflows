@@ -65,23 +65,13 @@ function bashToolResultText(context: unknown): string {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// persistAgentSessions — file-backed by default, explicit false stays in-memory
+// persistAgentSessions — in-memory by default, file-backed keyed by project cwd
 // ═══════════════════════════════════════════════════════════════════════
 
-test("WorkflowAgent creates a file-backed session manager by default", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-persist-default-"));
-  const projectCwd = join(dir, "project");
-  const fakeHome = join(dir, "home");
-  try {
-    withFakeHome(fakeHome, () => {
-      const agent = new WorkflowAgent({ cwd: projectCwd });
-      const manager = (agent as unknown as WorkflowAgentPrivates).createSessionManager();
-      assert.equal(manager.isPersisted(), true, "default must persist child sessions");
-      assert.equal(manager.getCwd(), projectCwd);
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("WorkflowAgent uses an in-memory session manager by default", () => {
+  const agent = new WorkflowAgent({ cwd: "/tmp" });
+  const manager = (agent as unknown as WorkflowAgentPrivates).createSessionManager();
+  assert.equal(manager.isPersisted(), false, "default must stay in-memory");
 });
 
 test("WorkflowAgent with persistAgentSessions=false explicitly stays in-memory", () => {
@@ -189,7 +179,7 @@ test("persisted workflow children are listed by Pi under their unnamed main sess
       const parentSessionFile = parent.getSessionFile();
       assert.ok(parentSessionFile);
 
-      const agent = new WorkflowAgent({ cwd: projectCwd, parentSessionFile });
+      const agent = new WorkflowAgent({ cwd: projectCwd, persistAgentSessions: true, parentSessionFile });
       const child = (agent as unknown as WorkflowAgentPrivates).createSessionManager();
       assert.equal(child.getSessionDir(), parent.getSessionDir(), "children use the standard session dir");
       child.appendSessionInfo("workflow:run-1 child");
@@ -726,7 +716,7 @@ test("persistAgentSessions uses one file per named thread", () => {
   }
 });
 
-test("WorkflowAgent degrades to in-memory by default when the session directory can't be created", () => {
+test("WorkflowAgent degrades to in-memory when the session directory can't be created", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-persist-agent-fail-"));
   const projectCwd = join(dir, "project");
   const fakeHome = join(dir, "home");
@@ -742,7 +732,7 @@ test("WorkflowAgent degrades to in-memory by default when the session directory 
       const warnings: unknown[][] = [];
       console.warn = (...args: unknown[]) => warnings.push(args);
       try {
-        const agent = new WorkflowAgent({ cwd: projectCwd });
+        const agent = new WorkflowAgent({ cwd: projectCwd, persistAgentSessions: true });
         const manager = (agent as unknown as WorkflowAgentPrivates).createSessionManager();
         assert.equal(manager.isPersisted(), false, "must degrade to in-memory rather than throw");
         assert.ok(
