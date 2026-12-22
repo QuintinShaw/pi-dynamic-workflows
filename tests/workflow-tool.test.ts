@@ -510,7 +510,33 @@ test(
     assert.equal(manager.listRuns().length, 1, "exactly one new run created");
     // The returned text advertises the revise/iterate path.
     const text = res.content?.[0]?.type === "text" ? res.content[0].text : "";
-    assert.match(text, /resumeFromRunId/, "background text tells the model how to iterate");
+    assert.ok(text.includes(`resumeFromRunId="${details.runId}"`), "background guidance includes the run ID");
+  }),
+);
+
+test(
+  "completed parallel run names only failed agents and recommends a new run (#291)",
+  withToolTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(prompt: string) {
+          if (prompt === "slow") {
+            throw new WorkflowError("timeout", WorkflowErrorCode.AGENT_TIMEOUT, { recoverable: true });
+          }
+          return "OK";
+        },
+      },
+    });
+    const tool = createWorkflowTool({ cwd, manager });
+    const script = `export const meta = { name: 'partial', description: 'parallel failure' }
+return await parallel([() => agent('fast', { label: 'Healthy' }), () => agent('slow', { label: 'Deadline', retries: 0 })])`;
+    const done = await tool.execute("partial", { script, background: false }, undefined, undefined, undefined);
+    const text = done.content[0]?.type === "text" ? done.content[0].text : "";
+    assert.deepEqual((done.details as { result?: unknown }).result, ["OK", null]);
+    assert.match(text, /Failed agents: Deadline/);
+    assert.match(text, /start a new run/);
+    assert.doesNotMatch(text, /Healthy|resumeFromRunId/);
   }),
 );
 
@@ -547,6 +573,9 @@ test(
     const syncScript = `export const meta = { name: 'sync_sc', description: 'sync' }
 return await agent('one')`;
     const done = await tool.execute("sc2", { script: syncScript, background: false }, undefined, undefined, undefined);
+    const text = done.content[0]?.type === "text" ? done.content[0].text : "";
+    assert.match(text, /start a new run/);
+    assert.doesNotMatch(text, /resumeFromRunId|Failed agents/);
     const doneRunId = (done.details as { runId?: string }).runId;
     assert.ok(doneRunId);
     const structured = (
