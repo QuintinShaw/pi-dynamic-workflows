@@ -6,7 +6,7 @@
  *        ◀── (saved items in runs view) ──enter──▶ saved detail
  *
  * Keys: ↑/↓ (or j/k) select · enter/→ drill in · esc/← back (esc at top closes)
- *       On runs: p pause · x stop · r restart · s save · q quit
+ *       On runs: p pause · x stop · r resume · s save · a auto-resume · q quit
  *       On saved: x delete · q quit
  *
  * The state machine and line rendering are pure and unit-tested; the pi-tui
@@ -24,6 +24,7 @@ import {
 import type { Component, Focusable, MarkdownTheme, TUI } from "@earendil-works/pi-tui";
 import { Markdown, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { AgentUsage } from "./agent.js";
+import { agentFailureSummary, sanitizePersistedAgentFailures } from "./agent-failure.js";
 import type { ThemeLike, WorkflowAgentSnapshot, WorkflowSnapshot } from "./display.js";
 import { aggregateAgentUsage, fmtCost, fmtTokenSegment, tokenFigures } from "./display.js";
 import { journalReports, type PersistedRunState } from "./run-persistence.js";
@@ -37,6 +38,7 @@ import {
   savedWorkflowRevision,
   type WorkflowStorage,
 } from "./workflow-saved.js";
+import { saveAutoResumeAgentFailures } from "./workflow-settings.js";
 import { claimWorkflowsWebCard, createWorkflowsWebCard } from "./workflow-web-card.js";
 
 const STATUS_ICON: Record<string, string> = {
@@ -139,6 +141,8 @@ interface RunRow {
   runId: string;
   name: string;
   status: string;
+  resumable: boolean;
+  failureHint?: string;
   done: number;
   total: number;
   /** Fresh tokens for the whole run (see tokenFigures for the fallback rule). */
@@ -292,10 +296,23 @@ export class NavigatorModel {
       const fromAgents = live ? aggregateAgentUsage(agents) : summary.usage;
       const figures =
         fromAgents.fresh + fromAgents.cacheRead > fromUsage.fresh + fromUsage.cacheRead ? fromAgents : fromUsage;
+      const failureHint = agentFailureSummary({
+        status: live?.status ?? p.status,
+        pauseReason: p.pauseReason,
+        agentFailures: live?.agentFailures ?? p.agentFailures,
+        agentFailureRetryAttempts: live?.agentFailureRetryAttempts ?? p.agentFailureRetryAttempts,
+        agentFailureRetryAt: live?.agentFailureRetryAt ?? p.agentFailureRetryAt,
+      });
       return {
         runId: p.runId,
         name: asText(live?.snapshot.name ?? p.workflowName),
         status: live?.status ?? p.status,
+        resumable:
+          p.status === "paused" ||
+          p.status === "failed" ||
+          p.status === "aborted" ||
+          (p.status === "completed" && sanitizePersistedAgentFailures(p.agentFailures).length > 0),
+        ...(failureHint ? { failureHint } : {}),
         done: live ? agents.filter((a) => a.status === "done").length : summary.done,
         total: live ? agents.length : summary.total,
         fresh: figures.fresh,
@@ -304,6 +321,16 @@ export class NavigatorModel {
         cost: usage?.cost ?? 0,
       };
     });
+  }
+
+  runFailureHint(runId: string): string | undefined {
+    return this.runs().find((row) => row.runId === runId)?.failureHint;
+  }
+
+  /** Read the global switch when the manager exposes it (older test doubles may not). */
+  autoResumeAgentFailures(): boolean | undefined {
+    const manager = this.manager as { getAutoResumeAgentFailures?: () => boolean };
+    return typeof manager.getAutoResumeAgentFailures === "function" ? manager.getAutoResumeAgentFailures() : undefined;
   }
 
   /** Return saved workflows sorted by name, or [] when no storage configured. */
@@ -1475,7 +1502,8 @@ function renderNavigatorFrame(
         const meta = [`${row.done}/${row.total}`, tok, row.cost > 0 ? fmtCost(row.cost) : ""]
           .filter(Boolean)
           .join(" · ");
-        lines.push(sel(i, `${icon} ${row.name}  ${dim(`${row.runId} · ${row.status} · ${meta}`)}`));
+        const hint = row.failureHint ? ` · ${truncateToWidth(row.failureHint, 140, ELLIPSIS, false)}` : "";
+        lines.push(sel(i, `${icon} ${row.name}  ${dim(`${row.runId} · ${row.status} · ${meta}${hint}`)}`));
       } else {
         const workflow = item.workflow;
         const loc = workflow.location === "user" ? "~" : ".";
@@ -1486,17 +1514,23 @@ function renderNavigatorFrame(
   } else if (state.kind === "phases" && state.runId) {
     const phases = model.phases(state.runId);
     state.clamp(phases.length);
-    // Two-line header (name + description/status) then the combined frame.
-    lines.push(...twoPaneHeader(model, state.runId, phases, width, theme));
-    // Body cap: total height minus 2 header + 2 frame rules + blank + footer.
-    const bodyCap = Math.max(1, viewportRows - 2 /*header*/ - 2 /*rules*/ - 2 /*blank+footer*/);
+    // Two+ line header (name + description/status, optionally failure hint) then the combined frame.
+    const header = twoPaneHeader(model, state.runId, phases, width, theme);
+    const failureHint = model.runFailureHint(state.runId);
+    if (failureHint) header.push(dim(truncateToWidth(failureHint, width, ELLIPSIS, false)));
+    lines.push(...header);
+    // Body cap: total height minus header lines, 2 frame rules and 2 blank+footer.
+    const bodyCap = Math.max(1, viewportRows - header.length - 2 - 2);
     lines.push(...renderPhasesAgents(state, model, state.runId, width, theme, bodyCap));
   } else if (state.kind === "agents" && state.runId && state.phase) {
     const agents = model.agents(state.runId, state.phase);
     state.clamp(agents.length);
     const phases = model.phases(state.runId);
-    lines.push(...twoPaneHeader(model, state.runId, phases, width, theme));
-    const bodyCap = Math.max(1, viewportRows - 2 - 2 - 2);
+    const header = twoPaneHeader(model, state.runId, phases, width, theme);
+    const failureHint = model.runFailureHint(state.runId);
+    if (failureHint) header.push(dim(truncateToWidth(failureHint, width, ELLIPSIS, false)));
+    lines.push(...header);
+    const bodyCap = Math.max(1, viewportRows - header.length - 2 - 2);
     lines.push(...renderPhasesAgents(state, model, state.runId, width, theme, bodyCap));
   } else if (state.kind === "detail" && state.runId && state.agentId != null) {
     const a = model.agentDetail(state.runId, state.agentId);
@@ -1767,11 +1801,12 @@ function footerHint(
       const item = state.currentItem(snapshot ?? model.visible(state.filter));
       parts.push("↑/↓ select", "/ filter", "enter open", "esc back");
       if (item?.kind === "run") {
-        parts.push("p pause", "x stop", "r restart", "s save");
+        parts.push("p pause", "x stop", "r resume", "s save");
       } else if (item?.kind === "saved") {
         parts.push("r rename", "x delete");
       }
-      parts.push("q quit");
+      const auto = model.autoResumeAgentFailures();
+      parts.push(`a auto-resume:${auto === false ? "off" : "on"}`, "q quit");
       break;
     }
     default:
@@ -1875,7 +1910,8 @@ export type NavAction =
   | { type: "close" }
   | { type: "pause" }
   | { type: "stop" }
-  | { type: "restart" }
+  | { type: "resume" }
+  | { type: "toggleAutoResume" }
   | { type: "save" }
   | { type: "deleteSaved" }
   | { type: "filter" }
@@ -1934,7 +1970,9 @@ export function keyToAction(keyId: string | undefined, kind: ViewKind, itemKind?
     case "/":
       return kind === "runs" ? { type: "filter" } : { type: "none" };
     case "r":
-      return kind === "savedDetail" || itemKind === "saved" ? { type: "rename" } : { type: "restart" };
+      return kind === "savedDetail" || itemKind === "saved" ? { type: "rename" } : { type: "resume" };
+    case "a":
+      return { type: "toggleAutoResume" };
     case "s":
       if (itemKind === "saved") return { type: "none" };
       return { type: "save" };
@@ -1967,6 +2005,8 @@ export interface NavigatorOptions {
   getManager?: () => WorkflowManager;
   /** Overlay anchor position: "center" (default) or "right-center" for sidebar. */
   anchor?: OverlayAnchor;
+  /** Persist the global auto-resume switch; override in tests. */
+  saveAutoResumeAgentFailures?: (enabled: boolean) => void;
 }
 
 /**
@@ -1978,7 +2018,10 @@ export interface NavigatorOptions {
 export interface NavigatorActions {
   pause(runId: string): void;
   stop(runId: string): void;
-  restart(runId: string): void;
+  /** Resume the same run; never starts a duplicate. */
+  resume(runId: string): void;
+  toggleAutoResumeAgentFailures(): boolean;
+  getAutoResumeAgentFailures(): boolean;
   save(runId: string): void;
   /** True when the saved workflow was deleted. */
   deleteSaved(workflow: SavedWorkflow): boolean;
@@ -1994,6 +2037,7 @@ function createNavigatorActions(
   opts: NavigatorOptions,
 ): NavigatorActions {
   const getStorage = () => opts.getStorage?.() ?? opts.storage;
+  const persistAutoResume = opts.saveAutoResumeAgentFailures ?? saveAutoResumeAgentFailures;
   const register = (saved: SavedWorkflow) =>
     registerSavedWorkflow(
       pi,
@@ -2023,21 +2067,41 @@ function createNavigatorActions(
       }
       ui.notify(manager.stop(runId) ? `Stopped ${runId}` : `Cannot stop ${runId}`, "info");
     },
-    restart(runId) {
-      const run = manager.listRuns().find((candidate) => candidate.runId === runId);
-      if (!run?.script) {
-        ui.notify(`Cannot restart ${runId} (no script saved)`, "warning");
+    resume(runId) {
+      const run = manager.listAllRuns().find((candidate) => candidate.runId === runId);
+      const resumable =
+        run &&
+        (run.status === "paused" ||
+          run.status === "failed" ||
+          run.status === "aborted" ||
+          (run.status === "completed" && sanitizePersistedAgentFailures(run.agentFailures).length > 0));
+      if (!run || !resumable) {
+        ui.notify(`Cannot resume ${runId}`, "warning");
         return;
       }
-      try {
-        const { runId: newId } = manager.startInBackground(run.script, run.args);
-        ui.notify(`Restarted ${run.workflowName || "workflow"} as ${newId}`, "info");
-      } catch (error) {
-        ui.notify(
-          `Failed to restart ${run.workflowName || "workflow"}: ${error instanceof Error ? error.message : error}`,
-          "error",
-        );
-      }
+      void manager
+        .resume(runId)
+        .then((resumed) => {
+          ui.notify(resumed ? `Resumed ${runId}` : `Cannot resume ${runId}`, resumed ? "info" : "warning");
+        })
+        .catch((error) => {
+          ui.notify(`Failed to resume ${runId}: ${error instanceof Error ? error.message : error}`, "error");
+        });
+    },
+    toggleAutoResumeAgentFailures() {
+      const readable = manager as { getAutoResumeAgentFailures?: () => boolean };
+      const enabled = !(typeof readable.getAutoResumeAgentFailures === "function"
+        ? readable.getAutoResumeAgentFailures()
+        : true);
+      persistAutoResume(enabled);
+      const writable = manager as { setAutoResumeAgentFailures?: (value: boolean) => void };
+      if (typeof writable.setAutoResumeAgentFailures === "function") writable.setAutoResumeAgentFailures(enabled);
+      ui.notify(`Agent failure auto-resume ${enabled ? "on" : "off"}`, "info");
+      return enabled;
+    },
+    getAutoResumeAgentFailures() {
+      const readable = manager as { getAutoResumeAgentFailures?: () => boolean };
+      return typeof readable.getAutoResumeAgentFailures === "function" ? readable.getAutoResumeAgentFailures() : true;
     },
     save(runId) {
       const run = manager.listRuns().find((candidate) => candidate.runId === runId);
@@ -2301,12 +2365,15 @@ export function openWorkflowNavigator(
               if (runId) state.beginConfirmation("stop", { kind: "run", runId }, snapshot());
               break;
             }
-            case "restart": {
+            case "resume": {
               const id = state.activeRunId(model, snapshot());
-              if (id) actions.restart(id);
-              else ui.notify("No run selected to restart", "warning");
+              if (id) actions.resume(id);
+              else ui.notify("No run selected to resume", "warning");
               break;
             }
+            case "toggleAutoResume":
+              actions.toggleAutoResumeAgentFailures();
+              break;
             case "save": {
               const id = state.activeRunId(model, snapshot());
               if (id) actions.save(id);

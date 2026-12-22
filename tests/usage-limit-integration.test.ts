@@ -18,79 +18,16 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
-import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { createAgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createAgentSession } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { installHostCreateAgentSession, WorkflowAgent } from "../src/agent.js";
 import { WorkflowErrorCode } from "../src/errors.js";
 import { WorkflowManager } from "../src/workflow-manager.js";
-import { withFakeHomeAsync } from "./helpers/fake-home.js";
+import { withFauxSession } from "./helpers/faux-session.js";
 
 const USAGE_LIMIT_MSG = "Codex usage limit reached (plus plan). Resets in ~3h.";
 const UPSTREAM_ERROR_MSG = "402 Insufficient account funds";
-
-/**
- * Run `fn` with an isolated HOME and a scripted faux provider registered on a
- * test-scoped ModelRuntime — no real credentials are touched and no network
- * call can happen; `setResponses` queues the scripted turns.
- */
-async function withFauxSession(
-  fn: (ctx: {
-    cwd: string;
-    model: unknown;
-    modelRuntime: ModelRuntime;
-    setResponses: (msgs: unknown[]) => void;
-    fauxAssistantMessage: typeof import("@earendil-works/pi-ai").fauxAssistantMessage;
-  }) => Promise<void>,
-): Promise<void> {
-  const home = mkdtempSync(join(tmpdir(), "pi-dw-i26-home-"));
-  const cwd = mkdtempSync(join(tmpdir(), "pi-dw-i26-cwd-"));
-  const core = createFauxCore({
-    provider: "fauxtest",
-    models: [{ id: "faux-model", name: "Faux Model", contextWindow: 128000, maxTokens: 4096 }],
-  });
-  try {
-    await withFakeHomeAsync(home, async () => {
-      // Created inside the fake home so every default path stays isolated.
-      const modelRuntime = await ModelRuntime.create({
-        authPath: join(home, "auth.json"),
-        modelsPath: null,
-      });
-      modelRuntime.registerProvider("fauxtest", {
-        name: "Faux Test",
-        // Required by custom-model validation; never dialed — streamSimple intercepts.
-        baseUrl: "http://127.0.0.1:9/faux",
-        apiKey: "faux-dummy-key-not-used",
-        api: core.api,
-        streamSimple: core.streamSimple as never,
-        models: core.models.map((m) => ({
-          id: m.id,
-          name: m.name ?? m.id,
-          reasoning: false,
-          input: ["text"] as ("text" | "image")[],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: m.contextWindow ?? 128000,
-          maxTokens: m.maxTokens ?? 4096,
-        })),
-      });
-      const model = modelRuntime.getModel("fauxtest", "faux-model") ?? core.getModel();
-      await fn({
-        cwd,
-        model,
-        modelRuntime,
-        setResponses: (msgs) => core.setResponses(msgs as never),
-        fauxAssistantMessage,
-      });
-    });
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-    rmSync(cwd, { recursive: true, force: true });
-  }
-}
 
 test("a real subagent session that hits a usage limit surfaces PROVIDER_USAGE_LIMIT (not SCHEMA_NONCOMPLIANCE/EMPTY)", () =>
   withFauxSession(async ({ cwd, model, modelRuntime, setResponses, fauxAssistantMessage }) => {

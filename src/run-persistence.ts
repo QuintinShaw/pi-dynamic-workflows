@@ -5,6 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { AgentUsage } from "./agent.js";
+import type { PersistedAgentFailure } from "./agent-failure.js";
 import type { AgentHistoryEntry } from "./agent-history.js";
 import { WorkflowErrorCode } from "./errors.js";
 import {
@@ -113,6 +114,10 @@ export function sanitizeResumeMode(value: unknown): WorkflowResumeMode | undefin
   return value === "prefix" || value === "replay-completed" ? value : undefined;
 }
 
+export function sanitizeAgentFailureRetryAt(value: unknown): string | undefined {
+  return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : undefined;
+}
+
 export interface PersistedRunState {
   runId: string;
   workflowName: string;
@@ -139,6 +144,12 @@ export interface PersistedRunState {
   errorCode?: WorkflowErrorCode;
   /** Why a paused run is paused (e.g. "usage_limit" when a provider quota was hit). */
   pauseReason?: string;
+  /** Unresolved agent failures for same-run manual or automatic retry. */
+  agentFailures?: PersistedAgentFailure[];
+  /** Connection retry attempts in the current agent-failure pause cycle. */
+  agentFailureRetryAttempts?: number;
+  /** ISO timestamp at which the next connection retry may run. */
+  agentFailureRetryAt?: string;
   /** Provider reset hint for a usage-limit pause, e.g. "Resets in ~3h" (verbatim). */
   resetHint?: string;
   /** Durable workflow-controlled suspension and its at-most-once response. */

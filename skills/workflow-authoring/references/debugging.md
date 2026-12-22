@@ -8,6 +8,9 @@ Start from the symptom, then reproduce through the real workflow runtime with de
 | `parallel()` rejects input | Promises were passed instead of thunks | [runtime](runtime.md#topology) |
 | Synthesis starts early | Fan-out was not awaited as one complete result set | [pattern selection](pattern-selection.md#fan-out-and-synthesize) |
 | Coverage silently disappears | `null` results were filtered before IDs were ledgered | [lifecycle](lifecycle.md#retry-and-recoverable-failure) |
+| The host keeps pausing on agent failure instead of continuing with `null` | `autoResumeAgentFailures` is on by default for workflow hosts | [lifecycle](lifecycle.md#retry-and-recoverable-failure) |
+| Connection failure did not retry automatically | Only structured transport failures retry automatically, up to five persisted backoff attempts per cycle; manual Resume starts a fresh cycle | [lifecycle](lifecycle.md#retry-and-recoverable-failure) |
+| Resumed downstream result still reflects an old `null` | Same-run Resume reuses other completed calls, including those after a failed step; use an edited script when downstream must rerun | [lifecycle](lifecycle.md#resume) |
 | Wrong model is used | A higher-priority selector overrides the expected route | [registry ownership](registry-ownership.md#priority) |
 | Unknown `agentType` log | A live registry name was guessed or is unavailable | [registry ownership](registry-ownership.md#agent-types) |
 | Budget exceeds the number shown | The budget is a soft pre-call gate and work was in flight | [lifecycle](lifecycle.md#bounds-and-budget) |

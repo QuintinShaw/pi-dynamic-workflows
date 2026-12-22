@@ -132,20 +132,22 @@ test("the filter narrows runs and saved workflows as the TUI's does", () => {
   cancel();
 });
 
-test("run actions go through the navigator's own actions", () => {
-  const { send, calls, notified, cancel } = open();
+test("run actions go through the navigator's own actions", async () => {
+  const { send, calls, notified, runs, cancel } = open();
   send({ type: "pause", runId: "run-1" });
   send({ type: "stop", runId: "run-1" });
-  send({ type: "restart", runId: "run-1" });
+  runs[0] = { ...runs[0], status: "paused" };
+  send({ type: "resume", runId: "run-1" });
   send({ type: "stop", runId: "run-0" });
-  send({ type: "restart", runId: "run-0" });
-  assert.deepEqual(calls, ["pause:run-1", "stop:run-1", `start:${"export default async () => {}".length}`]);
+  send({ type: "resume", runId: "run-0" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ["pause:run-1", "stop:run-1", "resume:run-1"]);
   assert.deepEqual(notified, [
     { message: "Paused run-1", type: "info" },
     { message: "Stopped run-1", type: "info" },
-    { message: "Restarted audit as run-2", type: "info" },
     { message: "Cannot stop run-0", type: "warning" },
-    { message: "Cannot restart run-0 (no script saved)", type: "warning" },
+    { message: "Cannot resume run-0", type: "warning" },
+    { message: "Resumed run-1", type: "info" },
   ]);
   cancel();
 });

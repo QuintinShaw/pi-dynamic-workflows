@@ -5,7 +5,6 @@ import type { Component } from "@earendil-works/pi-tui";
 import type { WorkflowSnapshot } from "../src/display.js";
 import { WorkflowErrorCode } from "../src/errors.js";
 import type { PersistedRunState } from "../src/run-persistence.js";
-import { parseWorkflowScript } from "../src/workflow.js";
 import type { ManagedRun, WorkflowManager } from "../src/workflow-manager.js";
 import type { SavedWorkflow, WorkflowStorage } from "../src/workflow-saved.js";
 import {
@@ -625,9 +624,14 @@ test("keyToAction maps keys per view and itemKind", () => {
   assert.deepEqual(keyToAction("s", "runs", "run"), { type: "save" });
   assert.deepEqual(keyToAction("s", "runs", "saved"), { type: "none" });
 
-  // 'p' and 'r' unchanged
+  // 'p' pauses; 'r' resumes runs and renames saved workflows.
   assert.deepEqual(keyToAction("p", "runs"), { type: "pause" });
-  assert.deepEqual(keyToAction("r", "runs"), { type: "restart" });
+  assert.deepEqual(keyToAction("r", "runs"), { type: "resume" });
+  assert.deepEqual(keyToAction("r", "runs", "run"), { type: "resume" });
+  assert.deepEqual(keyToAction("r", "runs", "saved"), { type: "rename" });
+  assert.deepEqual(keyToAction("r", "savedDetail"), { type: "rename" });
+  assert.deepEqual(keyToAction("u", "runs"), { type: "none" });
+  assert.deepEqual(keyToAction("a", "runs"), { type: "toggleAutoResume" });
 });
 
 test("renderNavigator shows runs view with selected row and footer hint", () => {
@@ -639,6 +643,46 @@ test("renderNavigator shows runs view with selected row and footer hint", () => 
   assert.match(text, /❯ ◆ audit/);
   assert.match(text, /2\/3 · 150 tok · 900 cached/);
   assert.match(text, /enter open/);
+});
+
+test("renderNavigator surfaces pause reason, retry timing, and auto-resume state", () => {
+  const persisted = {
+    runId: "run-af",
+    workflowName: "recover",
+    status: "paused",
+    pauseReason: "agent_failure",
+    phases: [],
+    agents: [],
+    logs: [],
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    agentFailures: [
+      {
+        callId: "run-af:0",
+        frameRunId: "run-af",
+        index: 0,
+        hash: "a".repeat(64),
+        kind: "connection",
+        outcome: "paused",
+        diagnostic: "socket reset",
+        digest: "",
+      },
+    ],
+    agentFailureRetryAttempts: 0,
+    agentFailureRetryAt: new Date(Date.now() + 30_000).toISOString(),
+  } as PersistedRunState;
+  const model = new NavigatorModel({
+    listRuns: () => [persisted],
+    getRun: () => undefined,
+    getAutoResumeAgentFailures: () => false,
+  } as never);
+  const state = new NavigatorState();
+  const list = renderNavigator(state, model, 120).join("\n");
+  assert.match(list, /Paused waiting for connection retry 1\/5/);
+  assert.match(list, /socket reset/);
+  assert.match(list, /auto-resume:off/);
+  state.drill(model);
+  assert.match(renderNavigator(state, model, 120).join("\n"), /Paused waiting for connection retry 1\/5/);
 });
 
 test("renderNavigator shows empty hint when no runs", () => {
@@ -1039,7 +1083,7 @@ test("runs list aggregates per-agent figures for live runs whose run-level usage
   assert.match(lines.join("\n"), /1,200 tok|1[ .\u00a0]200 tok/);
 });
 
-test("restarting a run with a corrupt persisted script notifies an error instead of crashing the overlay (#330 audit)", async () => {
+test("resuming a corrupt-script run never reparses it or starts a duplicate (#330 audit)", async () => {
   const notifications: { message: string; type?: string }[] = [];
   const fakeUi = {
     notify: (message: string, type?: string) => {
@@ -1072,6 +1116,7 @@ test("restarting a run with a corrupt persisted script notifies an error instead
   // block \u2014 exactly the kind of corrupt on-disk run-persistence data #330
   // found no schema validation guards against.
   const corruptScript = "console.log('not a workflow script')";
+  const resumed: string[] = [];
   const fakeManager = {
     on: () => {},
     off: () => {},
@@ -1079,7 +1124,19 @@ test("restarting a run with a corrupt persisted script notifies an error instead
       {
         runId: "run-corrupt",
         workflowName: "corrupt-run",
-        status: "completed",
+        status: "failed",
+        phases: [],
+        agents: [],
+        logs: [],
+        script: corruptScript,
+        args: undefined,
+      } as unknown as PersistedRunState,
+    ],
+    listAllRuns: () => [
+      {
+        runId: "run-corrupt",
+        workflowName: "corrupt-run",
+        status: "failed",
         phases: [],
         agents: [],
         logs: [],
@@ -1088,11 +1145,12 @@ test("restarting a run with a corrupt persisted script notifies an error instead
       } as unknown as PersistedRunState,
     ],
     getRun: () => undefined,
-    startInBackground: (script: string) => {
-      // Mirrors the real WorkflowManager.startInBackground, which parses the
-      // script synchronously before doing anything else.
-      parseWorkflowScript(script);
-      return { runId: "should-not-be-reached" };
+    resume: (runId: string) => {
+      resumed.push(runId);
+      return Promise.resolve(true);
+    },
+    startInBackground: () => {
+      throw new Error("resume must not start a duplicate");
     },
   } as unknown as WorkflowManager;
 
@@ -1103,11 +1161,12 @@ test("restarting a run with a corrupt persisted script notifies an error instead
   await Promise.resolve();
 
   assert.ok(capturedComponent, "openWorkflowNavigator should have produced a component");
-  assert.doesNotThrow(() => capturedComponent?.handleInput("r"), "restart must not throw/crash the overlay");
+  assert.doesNotThrow(() => capturedComponent?.handleInput("r"), "resume must not throw/crash the overlay");
+  await Promise.resolve();
+  await Promise.resolve();
 
-  assert.equal(notifications.length, 1);
-  assert.equal(notifications[0].type, "error");
-  assert.match(notifications[0].message, /Failed to restart corrupt-run/);
+  assert.deepEqual(resumed, ["run-corrupt"]);
+  assert.deepEqual(notifications.at(-1), { message: "Resumed run-corrupt", type: "info" });
 });
 
 function fakeUiCapturingComponent(): {
