@@ -6,6 +6,7 @@ import { MAX_AGENTS_PER_RUN } from "./config.js";
 import {
   createToolUpdateWorkflowDisplay,
   createWorkflowSnapshot,
+  emptyFleetSummary,
   fmtCost,
   fmtFull,
   fmtTokenSegment,
@@ -15,7 +16,7 @@ import {
   type WorkflowSnapshot,
 } from "./display.js";
 import { WorkflowError, WorkflowErrorCode } from "./errors.js";
-import { resumePreview } from "./resume-preview.js";
+import { previewLabel, resumePreview } from "./resume-preview.js";
 import { parseWorkflowScript, type WorkflowResumeMode, type WorkflowRunResult } from "./workflow.js";
 import { WorkflowManager } from "./workflow-manager.js";
 import { createWorkflowStorage, type WorkflowStorage } from "./workflow-saved.js";
@@ -459,7 +460,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
           content: [
             {
               type: "text",
-              text: `Workflow **${result.meta.name}** completed with **${result.agentCount}** agent(s).${tokenInfo}\n\n## Result${formattedResult}${warningInfo}\n\n${reviseHint(result.runId)}`,
+              text: `Workflow **${result.meta.name}** completed with **${result.agentCount}** agent(s).${tokenInfo}\n\n## Result${formattedResult}${warningInfo}\n\n${completedHint(snapshot)}`,
             },
           ],
           details: {
@@ -544,15 +545,20 @@ export function backgroundStartedText(name: string, runId: string): string {
   ].join("\n");
 }
 
-/**
- * One-line hint telling the model it can iterate on a finished/running run by
- * resuming it with an edited script instead of re-running the whole workflow.
- * Unchanged agent() calls replay from the journal (cache); only edited/new ones
- * re-run. Omitted when there is no runId to reference.
- */
+function completedHint(snapshot: WorkflowSnapshot): string {
+  const fleet = emptyFleetSummary(snapshot.agents);
+  const hint = "This run is complete. To revise it, start a new run with the edited script.";
+  // The all-empty warning already lists failed agents and their errors.
+  if (fleet.allEmpty || !fleet.emptyCount) return hint;
+  const remaining = fleet.emptyCount - fleet.emptyLabels.length;
+  const labels = fleet.emptyLabels.map(previewLabel).join(", ");
+  return `Failed agents: ${labels}${remaining ? ` (+${remaining} more)` : ""}.\n${hint}`;
+}
+
+/** Explain how to revise a background run if it pauses or fails. */
 export function reviseHint(runId: string | undefined): string {
   if (!runId) return "";
-  return `To revise without re-running everything: re-call workflow with resumeFromRunId="${runId}" and an edited script — the unchanged completed prefix replays from cache. The first changed or unfinished call and its suffix run again by default. For a run paused inside a fan-out, add resumeMode="replay-completed" to also replay completed fan-out siblings across the never-completed gap.`;
+  return `If the run pauses or fails, re-call workflow with resumeFromRunId="${runId}" and an edited script — the unchanged completed prefix replays from cache. The first changed or unfinished call and its suffix run again by default. For a run paused inside a fan-out, add resumeMode="replay-completed" to also replay completed fan-out siblings across the never-completed gap.`;
 }
 
 /**

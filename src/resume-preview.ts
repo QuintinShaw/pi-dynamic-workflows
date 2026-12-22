@@ -2,7 +2,7 @@ import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { type PersistedAgentState, type PersistedRunState, sanitizeResumeMode } from "./run-persistence.js";
 import type { WorkflowResumeOptions } from "./workflow-manager.js";
 
-function previewLabel(label: string): string {
+export function previewLabel(label: string): string {
   const clean = stripVTControlCharacters(label.slice(0, 512))
     .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
     .trim();
