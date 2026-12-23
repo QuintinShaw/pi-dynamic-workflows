@@ -1251,19 +1251,16 @@ export class WorkflowAgent {
     const permitsChildTool = (name: string): boolean =>
       systemToolNames.has(name) ||
       (!deniedToolNames.has(name) && (name === "codemode" || !allowedToolNames || allowedToolNames.has(name)));
+    // Pi registers native tools independently of customTools, even without codemode.
+    const nativeToolNames = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
+    excludedTools.push(...nativeToolNames.filter((name) => !permitsChildTool(name)));
     if (childCodemode) {
       const effectiveCustomTools = this.sessionOptions.customTools ?? customTools;
       if (effectiveCustomTools.some((tool) => tool.name === "codemode")) {
         throw builtinExtensionError("builtin:codemode", 'conflicting tool "codemode"; remove the conflicting tool');
       }
-      // Pi creates core tools independently of customTools. Deny policy-filtered
-      // names at its registry boundary so codemode cannot rediscover them.
-      const policyTools = [
-        ...["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"].map((name) => ({ name })),
-        ...baseTools,
-        ...(options.tools ?? []),
-        ...effectiveCustomTools,
-      ];
+      // Also prevent codemode from rediscovering policy-filtered custom tools.
+      const policyTools = [...baseTools, ...(options.tools ?? []), ...effectiveCustomTools];
       excludedTools.push(...policyTools.filter((tool) => !permitsChildTool(tool.name)).map((tool) => tool.name));
       // Include denied names even when they have not registered yet.
       excludedTools.push(...[...deniedToolNames].filter((name) => !systemToolNames.has(name)));
