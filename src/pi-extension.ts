@@ -31,7 +31,11 @@ import { WorkflowManager } from "./workflow-manager.js";
 import { installWorkflowProgress } from "./workflow-progress.js";
 import { createWorkflowResultRenderer } from "./workflow-result-renderer.js";
 import { createWorkflowStorage, type WorkflowStorage } from "./workflow-saved.js";
-import { loadWorkflowSettings, saveWorkflowSettingsForCwd } from "./workflow-settings.js";
+import {
+  hasIgnoredProjectPersistenceOptOut,
+  loadWorkflowSettings,
+  saveWorkflowSettingsForCwd,
+} from "./workflow-settings.js";
 import { createWorkflowTool } from "./workflow-tool.js";
 import { registerWorkflowModelsCommand } from "./workflows-models-command.js";
 
@@ -43,6 +47,13 @@ export { installHostSessionCapture } from "./task-panel.js";
  * pi's own ~1MiB session scan — we only need the header and keep the read small.
  */
 const SESSION_HEADER_SCAN_BYTES = 64 * 1024;
+const LEGACY_PERSISTENCE_NOTICE_KEY = Symbol.for("@quintinshaw/pi-dynamic-workflows:legacy-persistence-notice-shown");
+const legacyPersistenceNoticeState = globalThis as typeof globalThis & { [key: symbol]: unknown };
+
+/** Reset process-wide notice state so tests do not leak across cases. */
+export function _resetLegacyPersistenceNoticeForTests(): void {
+  delete legacyPersistenceNoticeState[LEGACY_PERSISTENCE_NOTICE_KEY];
+}
 
 /**
  * Read-only probe of a session JSONL file's project cwd from its header line.
@@ -333,6 +344,20 @@ export default function extension(pi: ExtensionAPI, renderWorkflowResult = creat
         "warning",
       );
       pausedForMismatch = 0;
+    }
+
+    if (
+      legacyPersistenceNoticeState[LEGACY_PERSISTENCE_NOTICE_KEY] !== true &&
+      ctx.hasUI &&
+      hasIgnoredProjectPersistenceOptOut({ cwd: sessionCwd })
+    ) {
+      ctx.ui.notify(
+        manager.getPersistAgentSessions()
+          ? "Project-level persistAgentSessions: false is now ignored. Child-session transcripts will be saved because global persistAgentSessions is on. Set persistAgentSessions: false in the user-global settings or press c in the /workflows runs view to disable it."
+          : "Project-level persistAgentSessions settings are now ignored; child sessions stay in-memory unless you enable the user-global persistAgentSessions setting or press c in the /workflows runs view.",
+        "warning",
+      );
+      legacyPersistenceNoticeState[LEGACY_PERSISTENCE_NOTICE_KEY] = true;
     }
 
     manager.setMainModel(ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);

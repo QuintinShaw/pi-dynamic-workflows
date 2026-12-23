@@ -71,7 +71,7 @@ function bashToolResultText(context: unknown): string {
 test("WorkflowAgent uses an in-memory session manager by default", () => {
   const agent = new WorkflowAgent({ cwd: "/tmp" });
   const manager = (agent as unknown as WorkflowAgentPrivates).createSessionManager();
-  assert.equal(manager.isPersisted(), false, "default must stay in-memory (back-compat)");
+  assert.equal(manager.isPersisted(), false, "default must stay in-memory");
 });
 
 test("WorkflowAgent with persistAgentSessions=false explicitly stays in-memory", () => {
@@ -167,6 +167,39 @@ test("persistent child sessions record the parentSession header without inheriti
   }
 });
 
+test("persisted workflow children are listed by Pi under their unnamed main session with an orange name", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-nested-"));
+  const projectCwd = join(dir, "project");
+  const fakeHome = join(dir, "home");
+  try {
+    await withFakeHomeAsync(fakeHome, async () => {
+      const parent = SessionManager.create(projectCwd);
+      parent.appendMessage({ role: "user", content: "the actual prompt", timestamp: Date.now() } as never);
+      parent.appendMessage({ role: "assistant", content: [], timestamp: Date.now() } as never);
+      const parentSessionFile = parent.getSessionFile();
+      assert.ok(parentSessionFile);
+
+      const agent = new WorkflowAgent({ cwd: projectCwd, persistAgentSessions: true, parentSessionFile });
+      const child = (agent as unknown as WorkflowAgentPrivates).createSessionManager();
+      assert.equal(child.getSessionDir(), parent.getSessionDir(), "children use the standard session dir");
+      child.appendSessionInfo("workflow:run-1 child");
+      child.appendMessage({ role: "assistant", content: [], timestamp: Date.now() } as never);
+
+      const listed = await SessionManager.list(projectCwd);
+      const parentEntry = listed.find((entry) => entry.path === parentSessionFile);
+      const childEntry = listed.find((entry) => entry.path === child.getSessionFile());
+      assert.ok(parentEntry);
+      assert.equal(parentEntry.name, undefined, "the main session stays unnamed and white");
+      assert.equal(parentEntry.firstMessage, "the actual prompt", "the main title is the real prompt");
+      assert.ok(childEntry);
+      assert.equal(childEntry.parentSessionPath, parentSessionFile, "Pi nests the child under the main session");
+      assert.equal(childEntry.name, "workflow:run-1 child", "a child name makes Pi render it orange");
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("persistent and in-memory child sessions omit parentSession without a parent file", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-no-parent-"));
   const projectCwd = join(dir, "project");
@@ -252,7 +285,7 @@ test("onSessionCreated reports the effective manager before prompting and preser
 });
 
 test("WorkflowAgent retains one session manager per named thread", () => {
-  const agent = new WorkflowAgent({ cwd: "/tmp" }) as unknown as WorkflowAgentPrivates;
+  const agent = new WorkflowAgent({ cwd: "/tmp", persistAgentSessions: false }) as unknown as WorkflowAgentPrivates;
   const first = agent.createSessionManager("implementer");
   const again = agent.createSessionManager("implementer");
   const reviewer = agent.createSessionManager("reviewer");
@@ -260,7 +293,10 @@ test("WorkflowAgent retains one session manager per named thread", () => {
   assert.equal(again, first);
   assert.equal(again.getSessionId(), first.getSessionId());
   assert.notEqual(reviewer.getSessionId(), first.getSessionId());
-  const nextInvocation = new WorkflowAgent({ cwd: "/tmp" }) as unknown as WorkflowAgentPrivates;
+  const nextInvocation = new WorkflowAgent({
+    cwd: "/tmp",
+    persistAgentSessions: false,
+  }) as unknown as WorkflowAgentPrivates;
   assert.notEqual(nextInvocation.createSessionManager("implementer").getSessionId(), first.getSessionId());
   assert.notEqual(agent.createSessionManager(), agent.createSessionManager(), "unthreaded calls remain one-shot");
 });
@@ -269,7 +305,7 @@ test("WorkflowAgent rejects a named thread when its canonical cwd changes", () =
   const firstCwd = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-thread-cwd-first-"));
   const secondCwd = mkdtempSync(join(tmpdir(), "pi-dynamic-workflows-thread-cwd-second-"));
   try {
-    const agent = new WorkflowAgent({ cwd: firstCwd }) as unknown as WorkflowAgentPrivates;
+    const agent = new WorkflowAgent({ cwd: firstCwd, persistAgentSessions: false }) as unknown as WorkflowAgentPrivates;
     const first = agent.createSessionManager("implementer", firstCwd);
     assert.equal(
       agent.createSessionManager("implementer", firstCwd),
@@ -644,7 +680,7 @@ test("WorkflowAgent.run loads AGENTS resources per canonical cwd and reuses only
 });
 
 test("WorkflowAgent restores a failed named turn to its previous leaf", () => {
-  const agent = new WorkflowAgent({ cwd: "/tmp" }) as unknown as WorkflowAgentPrivates;
+  const agent = new WorkflowAgent({ cwd: "/tmp", persistAgentSessions: false }) as unknown as WorkflowAgentPrivates;
   const manager = agent.createSessionManager("implementer");
   const acceptedLeaf = manager.appendSessionInfo("accepted");
   manager.appendSessionInfo("failed-attempt");

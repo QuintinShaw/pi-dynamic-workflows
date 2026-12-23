@@ -4,20 +4,25 @@ import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createEffortState, effortDirective } from "../src/effort-command.js";
 import { registerWorkflowCommands } from "../src/workflow-commands.js";
-import { buildForcedWorkflowPrompt, WORKFLOW_TOOL_NAME } from "../src/workflow-editor.js";
+import { buildForcedWorkflowPrompt, installWorkflowKeywordArming, WORKFLOW_TOOL_NAME } from "../src/workflow-editor.js";
 import type { WorkflowManager } from "../src/workflow-manager.js";
 
 type Handler = (args: string, ctx: any) => Promise<void>;
+type EventHandler = (...args: any[]) => any;
 
 /** Capture the registered command + outputs for assertions. */
 function harness(
   managerOverrides: Record<string, any> = {},
   commandOptions: Record<string, any> = {},
   initialTools: string[] = [WORKFLOW_TOOL_NAME],
-  sendMessageImpl?: (
-    m: { customType?: string; content?: string },
-    options?: { triggerTurn?: boolean; deliverAs?: string },
-  ) => Promise<void>,
+  harnessOptions: {
+    withUserMessage?: boolean;
+    sendMessageImpl?: (
+      m: { customType?: string; content?: string },
+      options?: { triggerTurn?: boolean; deliverAs?: string },
+    ) => Promise<void>;
+    userMessageImpl?: (content: string, options?: Record<string, unknown>) => Promise<void>;
+  } = {},
 ) {
   const printed: string[] = [];
   const sent: Array<{
@@ -25,26 +30,42 @@ function harness(
     content?: string;
     options?: { triggerTurn?: boolean; deliverAs?: string };
   }> = [];
+  const userMessages: Array<{ content: string; options?: Record<string, unknown> }> = [];
   const notified: Array<{ message: string; type?: string }> = [];
   const calls: string[] = [];
   const activeTools = [...initialTools];
-  let handler: Handler | undefined;
+  const commands = new Map<string, Handler>();
+  const handlers = new Map<string, EventHandler>();
 
-  const pi: Partial<ExtensionAPI> = {
+  const pi: Partial<ExtensionAPI> & { handlers?: Map<string, EventHandler> } = {
     getCommands: () => [],
-    registerCommand: (_name: string, opts: { handler: Handler }) => {
-      handler = opts.handler;
+    registerCommand: (name: string, opts: { handler: Handler }) => {
+      commands.set(name, opts.handler);
+    },
+    on: (event: string, handler: EventHandler) => {
+      handlers.set(event, handler);
     },
     sendMessage:
-      sendMessageImpl ??
+      harnessOptions.sendMessageImpl ??
       (async (m, options) => {
         sent.push({ ...m, options });
         if (!options && typeof m.content === "string") printed.push(m.content);
       }),
+    sendUserMessage:
+      harnessOptions.withUserMessage === false
+        ? undefined
+        : async (content: string, options?: Record<string, unknown>) => {
+            if (harnessOptions.userMessageImpl) {
+              await harnessOptions.userMessageImpl(content, options);
+            } else {
+              userMessages.push({ content, options });
+            }
+          },
     getActiveTools: () => [...activeTools],
     setActiveTools: (toolNames: string[]) => {
       activeTools.splice(0, activeTools.length, ...toolNames);
     },
+    handlers,
   };
 
   const manager: Partial<WorkflowManager> = {
@@ -71,12 +92,25 @@ function harness(
   };
 
   registerWorkflowCommands(pi as unknown as ExtensionAPI, manager as unknown as WorkflowManager, commandOptions);
-  const ctx = { ui: { notify: (message: string, type?: string) => notified.push({ message, type }) } };
+  const ctx = {
+    isIdle: () => true,
+    ui: { notify: (message: string, type?: string) => notified.push({ message, type }) },
+  };
   const run = (args: string, ctxOverrides: Record<string, unknown> = {}) => {
+    const handler = commands.get("workflows");
     if (!handler) throw new Error("command not registered");
     return handler(args, { ...ctx, ...ctxOverrides });
   };
-  return { run, printed, sent, notified, calls, activeTools };
+  return { run, printed, sent, userMessages, notified, calls, activeTools, pi, handlers };
+}
+
+function installArmingFor(h: ReturnType<typeof harness>, effort = createEffortState()): void {
+  installWorkflowKeywordArming(h.pi as unknown as ExtensionAPI, effort, {
+    settingsStore: {
+      load: () => ({ keywordTriggerEnabled: true }),
+      save: () => {},
+    },
+  });
 }
 
 test("/workflows list shows empty hint when no runs", async () => {
@@ -139,45 +173,110 @@ test("/workflows run without prompt warns usage", async () => {
   assert.match(h.notified[0].message, /Usage: \/workflows run \[off\|high\|ultra\] <prompt>/);
 });
 
-test("/workflows run <prompt> sends a forced workflow follow-up turn", async () => {
+test("/workflows run <prompt> sends a clean normal user message and restores a visible workflow chat message", async () => {
   const h = harness();
+  const effort = createEffortState();
+  installArmingFor(h, effort);
   await h.run("run audit auth boundaries");
-  assert.equal(h.sent.length, 1);
-  assert.equal(h.sent[0].customType, "workflow-run");
-  // #P5: /workflows run is an explicit command → forcing directive (no question-escape).
-  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("audit auth boundaries"));
-  assert.doesNotMatch(h.sent[0].content ?? "", /answer it directly and stay/i, "no question-answer escape");
-  assert.match(h.sent[0].content ?? "", /Call the `workflow` tool now/i, "forces the tool call");
-  assert.equal(h.sent[0].options?.triggerTurn, true);
-  assert.equal(h.sent[0].options?.deliverAs, "followUp");
+  assert.equal(h.userMessages.length, 1);
+  assert.equal(h.sent.length, 0, "must not send a separate workflow-run custom message");
+  assert.equal(h.userMessages[0].content, "audit auth boundaries");
+  assert.deepEqual(h.userMessages[0].options, { deliverAs: "followUp", expandPromptTemplates: false });
   assert.deepEqual(h.activeTools, [WORKFLOW_TOOL_NAME], "does not duplicate an already-active workflow tool");
+
+  const sections: Record<string, string> = { earlier_extension: "KEEP_EARLIER" };
+  const beforeResult = h.handlers.get("before_agent_start")?.({
+    prompt: "audit auth boundaries",
+    systemPromptOptions: { sections },
+  });
+  assert.deepEqual(beforeResult, {
+    message: {
+      customType: "workflow-run",
+      content: buildForcedWorkflowPrompt("audit auth boundaries"),
+      display: true,
+    },
+  });
+  assert.deepEqual(sections, { earlier_extension: "KEEP_EARLIER" }, "forced turns stay out of system sections");
+  const content = buildForcedWorkflowPrompt("audit auth boundaries");
+  // #P5: /workflows run is an explicit command → forcing directive (no question-escape).
+  assert.doesNotMatch(content, /answer it directly and stay/i, "no question-answer escape");
+  assert.match(content, /Call the `workflow` tool now/i, "forces the tool call");
+
+  assert.equal(
+    h.handlers.get("before_agent_start")?.({ prompt: "a later ordinary prompt", systemPromptOptions: { sections } }),
+    undefined,
+    "forced message is consumed once",
+  );
+  assert.equal(sections.pi_dynamic_workflows_armed, undefined);
 });
 
-test("/workflows run <prompt> notifies error when sendMessage rejects and does not bubble", async () => {
-  const failingSend = async () => {
-    throw new Error("send failed");
-  };
-  const h = harness({}, {}, [WORKFLOW_TOOL_NAME], failingSend);
+test("/workflows run uses the self-contained custom message path while busy", async () => {
+  const effort = createEffortState();
+  effort.level = "ultra";
+  const h = harness({}, { effort });
+  await h.run("run high queued prompt", { isIdle: () => false });
+  assert.equal(h.userMessages.length, 0, "busy turns must not depend on the clean-message hook path");
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].customType, "workflow-run");
+  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("queued prompt", effortDirective("high")));
+  assert.equal(h.sent[0].options?.triggerTurn, true);
+  assert.equal(h.sent[0].options?.deliverAs, "followUp");
+});
+
+test("/workflows run notifies error when sendUserMessage rejects, does not fallback or retry", async () => {
+  const h = harness({}, {}, [WORKFLOW_TOOL_NAME], {
+    userMessageImpl: async () => {
+      throw new Error("send failed");
+    },
+  });
+  installArmingFor(h);
   await h.run("run audit auth");
   assert.ok(
     h.notified.some((n) => n.message === "Could not start the workflow turn."),
     "should notify the error message",
   );
+  assert.equal(h.sent.length, 0, "must not retry via the legacy custom-message path");
+  const sections: Record<string, string> = {};
+  const beforeResult = h.handlers.get("before_agent_start")?.({
+    prompt: "audit auth",
+    systemPromptOptions: { sections },
+  });
+  assert.equal(beforeResult, undefined, "failed submit cancels its forced message arm");
+  assert.equal(sections.pi_dynamic_workflows_armed, undefined);
+});
+
+test("/workflows run falls back to the legacy custom message when sendUserMessage is unavailable", async () => {
+  const h = harness({}, {}, [WORKFLOW_TOOL_NAME], { withUserMessage: false });
+  await h.run("run audit auth");
+  assert.equal(h.userMessages.length, 0);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].customType, "workflow-run");
+  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("audit auth"));
 });
 
 test("/workflows run adds the workflow tool when absent and does not depend on the keyword trigger", async () => {
   const h = harness({}, {}, ["bash", "read"]);
   await h.run("run summarize the auth module");
   assert.deepEqual(h.activeTools, ["bash", "read", WORKFLOW_TOOL_NAME]);
-  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("summarize the auth module"));
+  assert.equal(h.userMessages[0].content, "summarize the auth module");
 });
 
-test("/workflows run carries standing effort directives", async () => {
+test("/workflows run carries standing effort directives transiently", async () => {
   const effort = createEffortState();
   effort.level = "ultra";
   const h = harness({}, { effort });
+  installArmingFor(h, effort);
   await h.run("run do X");
-  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("do X", effortDirective("ultra")));
+  assert.equal(h.userMessages[0].content, "do X");
+  const sections: Record<string, string> = {};
+  assert.deepEqual(h.handlers.get("before_agent_start")?.({ prompt: "do X", systemPromptOptions: { sections } }), {
+    message: {
+      customType: "workflow-run",
+      content: buildForcedWorkflowPrompt("do X", effortDirective("ultra")),
+      display: true,
+    },
+  });
+  assert.equal(sections.pi_dynamic_workflows_armed, undefined);
 });
 
 test("/workflows run accepts per-run effort modifiers", async () => {
@@ -191,9 +290,19 @@ test("/workflows run accepts per-run effort modifiers", async () => {
   ];
   for (const [modifier, level, prompt] of cases) {
     const h = harness();
+    installArmingFor(h);
     await h.run(`run ${modifier} ${prompt}`);
-    assert.equal(h.sent.length, 1, `${modifier} should send one workflow turn`);
-    assert.equal(h.sent[0].content, buildForcedWorkflowPrompt(prompt, effortDirective(level)));
+    assert.equal(h.userMessages.length, 1, `${modifier} should send one clean workflow turn`);
+    assert.equal(h.userMessages[0].content, prompt);
+    const sections: Record<string, string> = {};
+    assert.deepEqual(h.handlers.get("before_agent_start")?.({ prompt, systemPromptOptions: { sections } }), {
+      message: {
+        customType: "workflow-run",
+        content: buildForcedWorkflowPrompt(prompt, effortDirective(level)),
+        display: true,
+      },
+    });
+    assert.equal(sections.pi_dynamic_workflows_armed, undefined);
     assert.match(h.notified[0]?.message ?? "", new RegExp(`Running workflow: ${prompt}`));
   }
 });
@@ -202,29 +311,59 @@ test("/workflows run modifiers override standing effort without changing it", as
   const standing = createEffortState();
   standing.level = "ultra";
   const h = harness({}, { effort: standing });
+  installArmingFor(h, standing);
   await h.run("run off do X");
   await h.run("run high do Y");
-  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("do X"));
-  assert.equal(h.sent[1].content, buildForcedWorkflowPrompt("do Y", effortDirective("high")));
+  assert.equal(h.userMessages[0].content, "do X");
+  assert.equal(h.userMessages[1].content, "do Y");
+  const sections: Record<string, string> = {};
+  assert.equal(
+    (
+      h.handlers.get("before_agent_start")?.({ prompt: "do X", systemPromptOptions: { sections } }) as {
+        message?: { content?: string };
+      }
+    ).message?.content,
+    buildForcedWorkflowPrompt("do X"),
+  );
+  assert.equal(
+    (
+      h.handlers.get("before_agent_start")?.({ prompt: "do Y", systemPromptOptions: { sections } }) as {
+        message?: { content?: string };
+      }
+    ).message?.content,
+    buildForcedWorkflowPrompt("do Y", effortDirective("high")),
+  );
   assert.equal(standing.level, "ultra", "one command must not change session effort");
 
   const off = createEffortState();
   const h2 = harness({}, { effort: off });
+  installArmingFor(h2, off);
   await h2.run("run ultra do Z");
-  assert.equal(h2.sent[0].content, buildForcedWorkflowPrompt("do Z", effortDirective("ultra")));
+  assert.equal(h2.userMessages[0].content, "do Z");
+  const sections2: Record<string, string> = {};
+  assert.deepEqual(
+    h2.handlers.get("before_agent_start")?.({ prompt: "do Z", systemPromptOptions: { sections: sections2 } }),
+    {
+      message: {
+        customType: "workflow-run",
+        content: buildForcedWorkflowPrompt("do Z", effortDirective("ultra")),
+        display: true,
+      },
+    },
+  );
   assert.equal(off.level, "off", "one command must not change session effort");
 });
 
 test("/workflows run only consumes exact effort modifiers", async () => {
   const h = harness();
   await h.run("run high-level audit auth");
-  assert.equal(h.sent[0].content, buildForcedWorkflowPrompt("high-level audit auth"));
+  assert.equal(h.userMessages[0].content, "high-level audit auth");
 
   const missing = harness();
   for (const modifier of ["off", "high", "ultra", "HIGH"]) {
     await missing.run(`run ${modifier}`);
   }
-  assert.equal(missing.sent.length, 0);
+  assert.equal(missing.userMessages.length, 0);
   assert.equal(missing.notified.length, 4);
   assert.ok(
     missing.notified.every(

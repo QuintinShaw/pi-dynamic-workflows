@@ -591,6 +591,16 @@ export class WorkflowManager extends EventEmitter {
     return this.cwd;
   }
 
+  /** Whether subsequent workflow agents persist full transcripts as Pi sessions. */
+  getPersistAgentSessions(): boolean {
+    return this.persistAgentSessions;
+  }
+
+  /** Toggle transcript persistence for subsequent runs and resumes. */
+  setPersistAgentSessions(enabled: boolean): void {
+    this.persistAgentSessions = enabled === true;
+  }
+
   /**
    * Every live in-memory run, regardless of the navigator's session filter.
    * Stranded-pause / cross-session recovery must use this — listRuns() hides

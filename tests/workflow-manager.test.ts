@@ -3069,6 +3069,73 @@ return { parent, child, after }`;
 );
 
 test(
+  "a paused nested workflow resumed by a fresh manager does not re-dispatch completed work",
+  withTempCwd(async (cwd) => {
+    const runs = { parent: 0, child: 0, after: 0 };
+    let markAfterStarted: () => void = () => {};
+    const afterStarted = new Promise<void>((resolve) => {
+      markAfterStarted = resolve;
+    });
+    const loadSavedWorkflow = (name: string) =>
+      name === "child"
+        ? `export const meta = { name: 'child', description: 'nested child' }
+return await agent('child', { label: 'child' })`
+        : undefined;
+    const makeAgent = {
+      async run(prompt: string, options?: { signal?: AbortSignal }) {
+        if (prompt === "parent") {
+          runs.parent++;
+          return "parent-result";
+        }
+        if (prompt === "child") {
+          runs.child++;
+          return "child-result";
+        }
+        runs.after++;
+        if (runs.after === 1) {
+          markAfterStarted();
+          return new Promise((resolve, reject) => {
+            void resolve;
+            options?.signal?.addEventListener("abort", () => reject(new Error("paused after nested work")), {
+              once: true,
+            });
+          });
+        }
+        return "after-result";
+      },
+    };
+    const script = `export const meta = { name: 'nested_fresh_resume', description: 'fresh manager nested resume' }
+const parent = await agent('parent', { label: 'parent' })
+const child = await workflow('child')
+const after = await agent('after', { label: 'after' })
+return { parent, child, after }`;
+
+    const first = new WorkflowManager({ cwd, agent: makeAgent, loadSavedWorkflow });
+    first.on("error", () => {});
+    const { runId, promise } = first.startInBackground(script);
+    await afterStarted;
+    assert.equal(first.pause(runId), true);
+    await assert.rejects(promise);
+    assert.equal(first.getPersistence().load(runId)?.status, "paused");
+    assert.deepEqual(runs, { parent: 1, child: 1, after: 1 });
+
+    const fresh = new WorkflowManager({ cwd, agent: makeAgent, loadSavedWorkflow });
+    fresh.on("error", () => {});
+    assert.equal(await fresh.resume(runId), true);
+    for (let i = 0; i < 2000 && fresh.getRun(runId)?.status === "running"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+
+    assert.equal(fresh.getPersistence().load(runId)?.status, "completed");
+    assert.deepEqual(runs, { parent: 1, child: 1, after: 2 }, "only unfinished work dispatches after resume");
+    const result = fresh.getRun(runId)?.result?.result as Record<string, unknown> | undefined;
+    assert.equal(result?.parent, "parent-result");
+    assert.equal(result?.child, "child-result");
+    assert.equal(result?.after, "after-result");
+  }),
+);
+
+test(
   "edited parent call invalidates nested and suffix journal replay",
   withTempCwd(async (cwd) => {
     const runs = { parent: 0, child: 0, after: 0 };
@@ -5252,15 +5319,23 @@ return results`;
 );
 
 test(
-  "persistAgentSessions plumbs through the manager into runWorkflow options",
+  "persistAgentSessions getter/setter toggles the flag passed to subsequent runs",
   withTempCwd(async (cwd) => {
     const manager = new WorkflowManager({ cwd, agent: fakeAgent(), persistAgentSessions: true });
-    // The manager forwards the flag on every runWorkflow call; the flag is
-    // captured at construction and defaults to false when omitted.
-    assert.equal((manager as unknown as { persistAgentSessions: boolean }).persistAgentSessions, true);
+    assert.equal(manager.getPersistAgentSessions(), true);
 
     const defaulted = new WorkflowManager({ cwd, agent: fakeAgent() });
-    assert.equal((defaulted as unknown as { persistAgentSessions: boolean }).persistAgentSessions, false);
+    assert.equal(defaulted.getPersistAgentSessions(), false);
+    defaulted.setPersistAgentSessions(true);
+    assert.equal(defaulted.getPersistAgentSessions(), true);
+    defaulted.setPersistAgentSessions(false);
+    assert.equal(defaulted.getPersistAgentSessions(), false);
+
+    defaulted.setPersistAgentSessions(true);
+    defaulted.reconfigureAfterReload({});
+    assert.equal(defaulted.getPersistAgentSessions(), false, "reload defaults omitted persistence to off");
+    defaulted.reconfigureAfterReload({ persistAgentSessions: true });
+    assert.equal(defaulted.getPersistAgentSessions(), true);
 
     // The run still completes normally with the flag set (injected agent
     // runner, so no real session is created here).

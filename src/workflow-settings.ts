@@ -38,7 +38,9 @@ export interface WorkflowSettings {
    * Persist each workflow subagent transcript as a real pi session file under
    * the standard sessions directory (~/.pi/agent/sessions/<encoded-cwd>/),
    * keyed by the project cwd. Default false: subagent sessions stay in-memory
-   * and only the compacted history embedded in the run JSON survives.
+   * and only the compacted history embedded in the run JSON survives. Only the
+   * user-global settings file controls this value; repo-local and external
+   * project overrides are ignored.
    */
   persistAgentSessions?: boolean;
   /**
@@ -118,6 +120,8 @@ export function getProjectLocalWorkflowSettingsPath(cwd: string): string {
  * the project-local in-repo file (`<cwd>/.pi/workflows/settings.json`), then
  * the per-project override under the workflow home's `projects/<key>/` — so a
  * repo can ship defaults while a user's own project override still wins.
+ * `persistAgentSessions` is the exception: it is user-global only, so project
+ * files cannot opt a user into writing full child transcripts to disk.
  */
 export function loadWorkflowSettings(settingsPathOrOptions?: string | WorkflowSettingsOptions): WorkflowSettings {
   const options = normalizeOptions(settingsPathOrOptions);
@@ -126,11 +130,25 @@ export function loadWorkflowSettings(settingsPathOrOptions?: string | WorkflowSe
     options.projectLocalSettingsPath ?? (options.cwd ? getProjectLocalWorkflowSettingsPath(options.cwd) : undefined);
   const projectPath =
     options.projectSettingsPath ?? (options.cwd ? getWorkflowProjectSettingsPath(options.cwd) : undefined);
+  const projectLocalSettings = projectLocalPath ? readSettings(projectLocalPath) : {};
+  const projectSettings = projectPath ? readSettings(projectPath) : {};
+  delete projectLocalSettings.persistAgentSessions;
+  delete projectSettings.persistAgentSessions;
   return {
     ...globalSettings,
-    ...(projectLocalPath ? readSettings(projectLocalPath) : {}),
-    ...(projectPath ? readSettings(projectPath) : {}),
+    ...projectLocalSettings,
+    ...projectSettings,
   };
+}
+
+/** True when a project file has an old persistAgentSessions: false opt-out, which is now ignored. */
+export function hasIgnoredProjectPersistenceOptOut(settingsPathOrOptions?: string | WorkflowSettingsOptions): boolean {
+  const options = normalizeOptions(settingsPathOrOptions);
+  const projectLocalPath =
+    options.projectLocalSettingsPath ?? (options.cwd ? getProjectLocalWorkflowSettingsPath(options.cwd) : undefined);
+  const projectPath =
+    options.projectSettingsPath ?? (options.cwd ? getWorkflowProjectSettingsPath(options.cwd) : undefined);
+  return [projectLocalPath, projectPath].some((path) => path && readSettings(path).persistAgentSessions === false);
 }
 
 /** Merge known settings into the user-level settings file. */
@@ -153,9 +171,12 @@ export function saveWorkflowSettings(
 /** Save a global preference and update an existing project override if one is present. */
 export function saveWorkflowSettingsForCwd(settings: WorkflowSettings, cwd: string): void {
   saveWorkflowSettings(settings);
+  const projectSettings = { ...settings };
+  delete projectSettings.persistAgentSessions;
+  if (Object.keys(projectSettings).length === 0) return;
   const projectPath = getWorkflowProjectSettingsPath(cwd);
   if (existsSync(projectPath)) {
-    saveWorkflowSettings(settings, { projectSettingsPath: projectPath, scope: "project" });
+    saveWorkflowSettings(projectSettings, { projectSettingsPath: projectPath, scope: "project" });
   }
 }
 
