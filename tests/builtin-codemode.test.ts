@@ -59,6 +59,42 @@ function toolOutputs(context: { messages: readonly unknown[] }): string {
   return JSON.stringify(results);
 }
 
+test("native child tools respect the role policy without codemode", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-dw-native-tool-policy-"));
+  try {
+    await withFakeHomeAsync(home, async () => {
+      const core = createFauxCore({ provider: "faux-tool-policy", models: [{ id: "model" }] });
+      const registry = await fauxRegistryFor(home, [["faux-tool-policy", core]]);
+      const agent = new WorkflowAgent({
+        cwd: home,
+        modelRegistry: registry,
+        session: {
+          settingsManager: pi.SettingsManager.inMemory({ defaultTools: ["read", "bash", "edit", "write", "grep"] }),
+        },
+      });
+      const requestedTools: string[][] = [];
+      for (const toolNames of [["read", "grep", "write"], undefined]) {
+        core.setResponses([
+          (context) => {
+            requestedTools.push(requestToolNames(context).sort());
+            return fauxAssistantMessage("checked");
+          },
+        ]);
+        assert.equal(
+          await agent.run("task", { model: "faux-tool-policy/model", toolNames, disallowedToolNames: ["write"] }),
+          "checked",
+        );
+      }
+      assert.deepEqual(requestedTools, [
+        ["grep", "read"],
+        ["bash", "edit", "grep", "read"],
+      ]);
+    });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("builtin activation is opt-in, exclusion wins, and file conflicts fail", { skip: !capable }, async () => {
   const home = mkdtempSync(join(tmpdir(), "pi-dw-builtin-activation-"));
   try {
