@@ -110,6 +110,8 @@ export interface ManagedRun {
   journal: JournalEntry[];
   /** Latest durable checkpoint transition for this run. */
   checkpoint?: WorkflowCheckpoint;
+  /** Active pause cause while paused; historical checkpoints never imply the current cause. */
+  pauseReason?: string;
   /** Cross-process execution lease for this run, when it is actively executing. */
   lease?: RunLease;
   /**
@@ -287,8 +289,6 @@ export interface ExecOptions {
   resumeJournal?: Map<string, JournalEntry>;
   /** Resume: unresolved failed calls to retry. */
   retryFailedAgents?: PersistedAgentFailure[];
-  /** Reuse other completed journal entries around failed calls. */
-  reuseCompletedOnRetry?: boolean;
   /** Durable checkpoint response being replayed by this execution. */
   resumeCheckpoint?: WorkflowCheckpoint;
   /**
@@ -398,7 +398,7 @@ export interface WorkflowManagerOptions {
    * inheritMainModel user setting; default false (legacy routing).
    */
   inheritMainModel?: boolean;
-  /** Global behavior for exhausted agent failures (default true when omitted). */
+  /** Global behavior for exhausted agent failures (default false). */
   autoResumeAgentFailures?: boolean;
   /**
    * The host Pi session's model registry. When provided, workflow subagents
@@ -591,7 +591,7 @@ export class WorkflowManager extends EventEmitter {
     this.providerMiddlewareExtensions = options.providerMiddlewareExtensions;
     this.persistAgentSessions = options.persistAgentSessions ?? false;
     this.inheritMainModel = options.inheritMainModel ?? false;
-    this.autoResumeAgentFailures = options.autoResumeAgentFailures ?? true;
+    this.autoResumeAgentFailures = options.autoResumeAgentFailures ?? false;
     this.maxTerminalRunsInMemory = options.maxTerminalRunsInMemory ?? DEFAULT_MAX_TERMINAL_RUNS_IN_MEMORY;
     this.persistence = createRunPersistence(this.cwd);
     this.recoverStaleRuns();
@@ -631,7 +631,7 @@ export class WorkflowManager extends EventEmitter {
     this.persistAgentSessions = enabled === true;
   }
 
-  /** Global runtime switch for agent-failure checkpoints (default true). */
+  /** Global runtime switch for agent-failure checkpoints (default false). */
   getAutoResumeAgentFailures(): boolean {
     return this.autoResumeAgentFailures;
   }
@@ -751,9 +751,7 @@ export class WorkflowManager extends EventEmitter {
     this.providerMiddlewareExtensions = options.providerMiddlewareExtensions;
     this.persistAgentSessions = options.persistAgentSessions ?? false;
     this.inheritMainModel = options.inheritMainModel ?? false;
-    if (typeof options.autoResumeAgentFailures === "boolean") {
-      this.setAutoResumeAgentFailures(options.autoResumeAgentFailures);
-    }
+    this.setAutoResumeAgentFailures(options.autoResumeAgentFailures ?? false);
   }
 
   /** Set the session's main model (provider/id). Used to auto-tier explore agents. */
@@ -1087,7 +1085,6 @@ export class WorkflowManager extends EventEmitter {
         loadSavedWorkflow: this.loadSavedWorkflow,
         resumeJournal,
         retryFailedAgents: managed.agentFailures,
-        reuseCompletedOnRetry: exec.reuseCompletedOnRetry === true && (managed.agentFailures?.length ?? 0) > 0,
         autoResumeAgentFailures: this.autoResumeAgentFailures,
         resumeFromRunId: resumeJournal ? managed.runId : undefined,
         resumeMode,
@@ -1095,13 +1092,18 @@ export class WorkflowManager extends EventEmitter {
         onWorkflowCheckpoint: (checkpoint) => {
           const previousCheckpoint = managed.checkpoint;
           const previousStatus = managed.status;
+          const previousPauseReason = managed.pauseReason;
           managed.checkpoint = checkpoint;
-          if (checkpoint.status === "waiting") managed.status = "paused";
+          if (checkpoint.status === "waiting") {
+            managed.status = "paused";
+            managed.pauseReason = "workflow_checkpoint";
+          }
           try {
             this.persistRun(managed, true);
           } catch (error) {
             managed.checkpoint = previousCheckpoint;
             managed.status = previousStatus;
+            managed.pauseReason = previousPauseReason;
             throw error;
           }
         },
@@ -1442,6 +1444,7 @@ export class WorkflowManager extends EventEmitter {
     } catch (error) {
       if (error instanceof WorkflowCheckpointSuspensionError && !managed.controller.signal.aborted) {
         managed.status = "paused";
+        managed.pauseReason = "workflow_checkpoint";
         managed.error = undefined;
         this.persistRun(managed);
         if (this.isCurrent(managed)) {
@@ -1457,6 +1460,7 @@ export class WorkflowManager extends EventEmitter {
 
       if (error instanceof WorkflowAgentFailureSuspensionError && !managed.controller.signal.aborted) {
         managed.status = "paused";
+        managed.pauseReason = "agent_failure";
         managed.error = undefined;
         managed.agentFailures = upsertAgentFailure(managed.agentFailures ?? [], {
           ...error.failure,
@@ -1519,6 +1523,7 @@ export class WorkflowManager extends EventEmitter {
         // quota checkpoint. Preserve its reset hint and scheduler path instead
         // of letting the later control reclassify it as an ordinary failure.
         managed.status = "paused";
+        managed.pauseReason = "usage_limit";
         managed.usageLimitPause = workflowError;
       } else if (externalAbortOwnsExecution) {
         // The host signal happened first. Its cancellation remains the terminal
@@ -1868,20 +1873,7 @@ export class WorkflowManager extends EventEmitter {
         agentTimeoutMs: managed.agentTimeoutMs,
         concurrency: managed.concurrency,
         agentRetries: managed.agentRetries,
-        pauseReason:
-          managed.status === "paused"
-            ? managed.usageLimitPause
-              ? // usageLimitPause is only ever set when the escaping error is
-                // genuinely PROVIDER_USAGE_LIMIT, so it is unambiguous and wins:
-                // a checkpoint in ANY status (waiting/resuming/consumed) must
-                // never mask it — coldStartRearm filters on this value.
-                "usage_limit"
-              : managed.checkpoint
-                ? "workflow_checkpoint"
-                : (managed.agentFailures?.some((failure) => failure.outcome === "paused") ?? false)
-                  ? "agent_failure"
-                  : undefined
-            : undefined,
+        pauseReason: managed.status === "paused" ? managed.pauseReason : undefined,
         resetHint:
           managed.status === "paused" && managed.usageLimitPause ? managed.usageLimitPause.resetHint : undefined,
         phases: managed.snapshot.phases,
@@ -1938,6 +1930,7 @@ export class WorkflowManager extends EventEmitter {
     if (managed?.status !== "running") return false;
 
     managed.status = "paused";
+    managed.pauseReason = undefined;
     this.abortForLifecycleControl(managed, "pause");
     this.emit("paused", { runId });
     // Persist the requested lifecycle state immediately, but retain the lease
@@ -2423,7 +2416,6 @@ export class WorkflowManager extends EventEmitter {
     const execution = this.executeRun(managed, script, args, {
       resumeJournal,
       retryFailedAgents: managed.agentFailures,
-      reuseCompletedOnRetry: (managed.agentFailures?.length ?? 0) > 0 && script === persisted.script,
       resumeCheckpoint: resumeCheckpoint?.status === "resuming" ? resumeCheckpoint : undefined,
       resumeMode: managed.resumeMode,
       // Per-execution host knob (see WorkflowResumeOptions); undefined falls

@@ -23,11 +23,43 @@ export interface PersistedAgentFailure {
 export const MAX_AGENT_FAILURES = 100;
 const MAX_DIAGNOSTIC_CHARS = 1000;
 const MAX_DIGEST_ENTRY_CHARS = 600;
+const MAX_DIGEST_TOOL_CHARS = 240;
 const MAX_DIGEST_CHARS = 3600;
 
 export function agentFailureKind(error: unknown): AgentFailureKind {
   if (error instanceof WorkflowError && error.code === WorkflowErrorCode.AGENT_CONNECTION_FAILURE) return "connection";
   return classifyConnectionFailure(error) ? "connection" : "agent";
+}
+
+function redactSensitiveText(value: string): string {
+  const key =
+    "api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|id[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|password|passwd|secret|token|authorization";
+  return (
+    value
+      // URL query/fragment values, including tokens in otherwise useful URLs.
+      .replace(new RegExp(`([?&#](?:${key})=)[^&#\\s"'<>]*`, "gi"), "$1[redacted]")
+      // JSON/object string fields, including escaped values.
+      .replace(
+        new RegExp(`(["'])(${key})\\1(\\s*:\\s*)(["'])(?:\\\\.|(?!\\4)[\\s\\S])*?\\4`, "gi"),
+        (_match, keyQuote, field, separator, valueQuote) =>
+          `${keyQuote}${field}${keyQuote}${separator}${valueQuote}[redacted]${valueQuote}`,
+      )
+      // Quoted JSON keys with bare scalar values.
+      .replace(
+        new RegExp(`(["'])(${key})\\1(\\s*:\\s*)([^"'\\s,}\\]]+)`, "gi"),
+        (_match, keyQuote, field, separator) => `${keyQuote}${field}${keyQuote}${separator}[redacted]`,
+      )
+      // Authorization headers may put an arbitrary scheme before the credential.
+      .replace(
+        /\b(authorization)\b(\s*[:=]\s*)(?:[A-Za-z][A-Za-z0-9_-]*\s+)?(?:"[^"]*"|'[^']*'|[^\s,;&"'}]+)/gi,
+        "$1$2[redacted]",
+      )
+      // Bare key/value or key: value forms, including bearer credentials.
+      .replace(
+        new RegExp(`\\b(${key}|bearer)\\b(\\s*[:=]\\s*|\\s+)(?:"[^"]*"|'[^']*'|[^\\s,;&"'}]+)`, "gi"),
+        "$1$2[redacted]",
+      )
+  );
 }
 
 export function sanitizeFailureText(value: unknown, maxChars: number): string {
@@ -38,10 +70,8 @@ export function sanitizeFailureText(value: unknown, maxChars: number): string {
       return code < 32 || (code >= 127 && code <= 159) ? " " : ch;
     })
     .join("");
-  const text = withoutControls
+  const text = redactSensitiveText(withoutControls)
     .replace(/\r\n?/g, "\n")
-    // Redact common credential shapes from untrusted output.
-    .replace(/\b(bearer|token|api[-_ ]?key|password|secret)\b(\s*[:=]\s*|\s+)[^\s"']+/gi, "$1$2[redacted]")
     .replace(/\b(?:sk|ghp|github_pat|xox[baprs])-?[A-Za-z0-9_-]{12,}\b/g, "[redacted]")
     .replace(/\s+/g, " ")
     .trim();
@@ -66,7 +96,10 @@ export function buildFailureDigest(history: readonly AgentHistoryEntry[] | undef
           : entry.kind === "toolCall"
             ? `tool_call${entry.toolName ? `:${entry.toolName}` : ""}`
             : entry.role;
-    text = sanitizeFailureText(text, MAX_DIGEST_ENTRY_CHARS);
+    text = sanitizeFailureText(
+      text,
+      entry.kind === "toolResult" || entry.kind === "toolCall" ? MAX_DIGEST_TOOL_CHARS : MAX_DIGEST_ENTRY_CHARS,
+    );
     if (text) parts.push(`${who}: ${text}`);
   }
   if (error instanceof Error && error.message) {
@@ -115,7 +148,7 @@ export function agentFailureSummary(run: {
     return `Paused after ${subject.toLowerCase()}; manual Resume required. ${diagnostic}.`;
   }
   if (run.status === "completed") {
-    return `Completed with ${subject.toLowerCase()}; Resume available and reuses other completed work, so later reused results may depend on the missing earlier result. ${diagnostic}.`;
+    return `Completed with ${subject.toLowerCase()}; Resume available and reruns later work derived from the missing result. ${diagnostic}.`;
   }
   if (run.status === "failed" || run.status === "aborted") {
     return `Resume available for ${subject.toLowerCase()} in the same run. ${diagnostic}.`;

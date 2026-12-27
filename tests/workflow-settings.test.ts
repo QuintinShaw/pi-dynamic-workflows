@@ -41,13 +41,13 @@ describe("workflow settings", () => {
     });
   });
 
-  it("keeps autoResumeAgentFailures global-only, default on, and rejects project overrides", () => {
+  it("keeps autoResumeAgentFailures global-only, default off, and rejects project overrides", () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-dw-auto-resume-settings-"));
     try {
       const globalPath = join(dir, "global.json");
       const localPath = join(dir, "local.json");
       const projectPath = join(dir, "project.json");
-      assert.equal(loadAutoResumeAgentFailures(globalPath), true);
+      assert.equal(loadAutoResumeAgentFailures(globalPath), false);
       saveAutoResumeAgentFailures(false, globalPath);
       assert.equal(loadAutoResumeAgentFailures(globalPath), false);
       assert.deepEqual(loadWorkflowSettings({ settingsPath: globalPath }), { autoResumeAgentFailures: false });
@@ -64,7 +64,7 @@ describe("workflow settings", () => {
       );
 
       writeFileSync(globalPath, JSON.stringify({ autoResumeAgentFailures: "no" }), "utf-8");
-      assert.equal(loadAutoResumeAgentFailures(globalPath), true);
+      assert.equal(loadAutoResumeAgentFailures(globalPath), false);
       assert.deepEqual(loadWorkflowSettings({ settingsPath: globalPath }), {});
     } finally {
       rmSync(dir, { recursive: true, force: true });

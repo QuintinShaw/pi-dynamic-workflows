@@ -198,8 +198,6 @@ export interface SharedRuntime {
   activeThreads: Set<string>;
   /** Whether a threaded call has invalidated journal replay for the remaining run tree. */
   resumeBarrierReached: boolean;
-  /** Whether same-generation completed work may replay across a failed-agent gap. */
-  reuseCompletedOnRetry: boolean;
 }
 
 /** Runtime instrumentation for workflow boundaries, quality helpers, and control attempts. */
@@ -297,9 +295,7 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
   resumeJournal?: Map<string, JournalEntry>;
   /** Resume: unresolved failed calls to retry with bounded prior-attempt context. */
   retryFailedAgents?: PersistedAgentFailure[];
-  /** Resume: reuse every other hash-matching completed journal entry around failures. */
-  reuseCompletedOnRetry?: boolean;
-  /** Default true: exhausted recoverable failures pause instead of returning null. */
+  /** Default false: exhausted recoverable failures pause instead of returning null. */
   autoResumeAgentFailures?: boolean;
   /** Report a persisted unresolved failure (paused, failed, or completed-partial). */
   onAgentFailure?: (failure: PersistedAgentFailure) => void;
@@ -875,9 +871,13 @@ export async function runWorkflow<T = unknown>(
     // Per-FRAME hook (not a run-tree counter — a sibling frame's miss must not
     // advance this frame's parent's boundary, #231 R5): lets an awaiting
     // parent learn THIS child re-ran calls live across an internal gap/edit.
-    // Replay-completed only: prefix reads neither state.gaps nor the hook, so
-    // both stay unallocated/unfired there (base allocated nothing).
-    if (resolvedResumeMode === "replay-completed") {
+    // Replay-completed always propagates. An agent-failure retry is also
+    // conservative in prefix mode, so stale parent downstream after the child
+    // does not replay; ordinary prefix keeps its legacy one-way boundary.
+    if (
+      resolvedResumeMode === "replay-completed" ||
+      (options.resumeJournal !== undefined && (options.retryFailedAgents?.length ?? 0) > 0)
+    ) {
       try {
         options.onJournalMiss?.();
       } catch {
@@ -924,7 +924,6 @@ export async function runWorkflow<T = unknown>(
     inFlight: new Set<Promise<unknown>>(),
     activeThreads: new Set<string>(),
     resumeBarrierReached: false,
-    reuseCompletedOnRetry: options.reuseCompletedOnRetry === true,
   };
   if (!shared.pendingUsageFinalizers) {
     shared.pendingUsageFinalizers = new Set<() => void>();
@@ -1238,16 +1237,18 @@ export async function runWorkflow<T = unknown>(
     const cached = agentOptions.thread ? undefined : options.resumeJournal?.get(deltaKey);
     const retryFailure = options.retryFailedAgents?.find((failure) => failure.callId === deltaKey);
     const retryingFailure = retryFailure !== undefined && retryFailure.hash === callHash;
-    if (retryFailure && !retryingFailure) shared.reuseCompletedOnRetry = false;
-    const reuseCompleted = shared.reuseCompletedOnRetry;
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
+    // A forced retry is a replay gap: its sequential downstream must rerun live
+    // instead of reusing results computed with the failed result. In
+    // replay-completed mode, same-window siblings remain eligible when safe.
+    if (retryingFailure && hashMatches) noteJournalMiss(callIndex, null, replayGen);
     if (
       !retryingFailure &&
-      (!shared.resumeBarrierReached || reuseCompleted) &&
+      !shared.resumeBarrierReached &&
       hashMatches &&
       !cachedEmptyOutput &&
-      (reuseCompleted || journalReplayAllowed(callIndex, replayGen))
+      journalReplayAllowed(callIndex, replayGen)
     ) {
       // Replay preserves the journaled model and historical session identity.
       const replayModel = cached.model ?? displayModel;
@@ -1898,8 +1899,7 @@ export async function runWorkflow<T = unknown>(
           sharedRuntime: shared,
           // Propagate the parent's store so nested agents share the same key-value space.
           sharedStore: store,
-          resumeJournal: prefixIntact || shared.reuseCompletedOnRetry ? options.resumeJournal : undefined,
-          reuseCompletedOnRetry: shared.reuseCompletedOnRetry,
+          resumeJournal: prefixIntact ? options.resumeJournal : undefined,
           resumeFromRunId: undefined,
           // Reuse the same runner so named threads span parent/child frames but
           // still die with this one top-level runWorkflow invocation.
@@ -1929,19 +1929,18 @@ export async function runWorkflow<T = unknown>(
       // promise: any wrapper adds a microtask tick between the child settling
       // and this frame resuming, and that tick is itself observable — it
       // flips the race between a microtask-deferred dispatch inside the
-      // child and this frame's post-child call (#231 R12 F1). No mode
-      // predicate is needed: in prefix the miss hook never fires (it is
-      // replay-completed-gated at noteJournalMiss), so the advance is a
-      // no-op there; in a fresh start that merely DECLARED replay-completed
-      // the hook DOES fire and the advance does write firstEdit, but with
-      // no journal the write is dead in effect — the reads that can change
-      // behavior are gated by a cached entry, and the propagation read's
-      // false branch (prefixIntact) yields the same undefined journal
-      // either way — so the live execution stays observably identical to
-      // prefix (invariant: a start-time declaration must not change the live
-      // execution).
+      // child and this frame's post-child call (#231 R12 F1). In
+      // replay-completed it advances firstEdit; in prefix the hook fires only
+      // for agent-failure retries and advances firstMiss to rerun parent
+      // downstream, preserving the ordinary-prefix one-way boundary. A fresh
+      // live run has no cached entries, so these updates change nothing.
       const advanceForChildMisses = () => {
-        if (childOwnMisses > 0) state.firstEdit = Math.min(state.firstEdit, state.callSeq);
+        if (childOwnMisses <= 0) return;
+        if (resolvedResumeMode === "replay-completed") {
+          state.firstEdit = Math.min(state.firstEdit, state.callSeq);
+        } else if ((options.retryFailedAgents?.length ?? 0) > 0) {
+          state.firstMiss = Math.min(state.firstMiss, state.callSeq);
+        }
       };
       let child: Awaited<typeof childRun>;
       try {

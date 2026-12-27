@@ -90,7 +90,7 @@ export class AgentFailureScheduler {
   }
 
   private enabled(): boolean {
-    return this.manager.getAutoResumeAgentFailures?.() ?? true;
+    return this.manager.getAutoResumeAgentFailures?.() ?? false;
   }
 
   private safe(fn: () => void): void {

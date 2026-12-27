@@ -65,7 +65,7 @@ export function fakeManager(
     },
     { runId: "run-0", workflowName: "older", status: "completed", phases: [], agents: [], logs: [] },
   ] as unknown as PersistedRunState[];
-  let autoResumeAgentFailures = true;
+  let autoResumeAgentFailures = false;
   const manager = Object.assign(emitter, {
     listRuns: () => runs,
     listAllRuns: () => runs,

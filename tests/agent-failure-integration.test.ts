@@ -24,6 +24,7 @@ test("a real subagent connection failure pauses and manual resume retries with p
     ]);
     const manager = new WorkflowManager({
       cwd,
+      autoResumeAgentFailures: true,
       agent: new WorkflowAgent({ cwd, session: { model: model as never, modelRuntime } }),
     });
     manager.on("error", () => {});

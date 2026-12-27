@@ -1816,7 +1816,7 @@ function footerHint(
       }
       parts.push(`c agent sessions:${model.persistAgentSessions() ? "on" : "off"}`);
       const auto = model.autoResumeAgentFailures();
-      parts.push(`a auto-resume:${auto === false ? "off" : "on"}`, "q quit");
+      parts.push(`a auto-resume:${auto ? "on" : "off"}`, "q quit");
       break;
     }
     default:
@@ -2108,7 +2108,7 @@ function createNavigatorActions(
       const readable = manager as { getAutoResumeAgentFailures?: () => boolean };
       const enabled = !(typeof readable.getAutoResumeAgentFailures === "function"
         ? readable.getAutoResumeAgentFailures()
-        : true);
+        : false);
       persistAutoResume(enabled);
       const writable = manager as { setAutoResumeAgentFailures?: (value: boolean) => void };
       if (typeof writable.setAutoResumeAgentFailures === "function") writable.setAutoResumeAgentFailures(enabled);
@@ -2117,7 +2117,7 @@ function createNavigatorActions(
     },
     getAutoResumeAgentFailures() {
       const readable = manager as { getAutoResumeAgentFailures?: () => boolean };
-      return typeof readable.getAutoResumeAgentFailures === "function" ? readable.getAutoResumeAgentFailures() : true;
+      return typeof readable.getAutoResumeAgentFailures === "function" ? readable.getAutoResumeAgentFailures() : false;
     },
     save(runId) {
       const run = manager.listRuns().find((candidate) => candidate.runId === runId);

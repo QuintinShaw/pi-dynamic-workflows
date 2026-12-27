@@ -49,7 +49,7 @@ export const WORKFLOW_AUTHORING_FROZEN_FILES = [
   },
   {
     path: "skills/workflow-authoring/references/lifecycle.md",
-    sha256: "15f0ed2b788dcc8144cff980fbd4b83a234821f6448321cea25c8a826c58f9f2",
+    sha256: "c5f632329977d928556a03344c8e76f3ccd4dde2eb504c99ec3f55a734fd28a9",
   },
   {
     path: "skills/workflow-authoring/references/pattern-selection.md",
@@ -69,7 +69,7 @@ export const WORKFLOW_AUTHORING_FROZEN_FILES = [
   },
   {
     path: "skills/workflow-authoring/references/debugging.md",
-    sha256: "3dc92fdbf0b228b1098c2bc9b7d30b5b24119fe2b34ed8ac85f7a598cb80f038",
+    sha256: "cbe8e76bf08b24e1584fe1c09faea44d794464304e4268caf44e2008ceb1e08f",
   },
   {
     path: "skills/workflow-authoring/examples/classify-and-act.js",

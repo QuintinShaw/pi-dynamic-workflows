@@ -71,6 +71,40 @@ test("failure digest is local, bounded, sanitized, and retry prompts do not accu
   assert.equal(sanitizeFailureText("ok\u0000\u001b[31m", 100), "ok [31m");
 });
 
+test("failure digest redacts JSON credentials and URL query tokens before storage or retry", () => {
+  const url = "https://example.test/run?access_token=DEMO_URL&ok=1";
+  const headers = "Authorization: Bearer DEMO_BEARER; Authorization: Basic DEMO_BASIC";
+  const failure = makeAgentFailure({
+    frameRunId: "run",
+    index: 0,
+    hash: "a".repeat(64),
+    kind: "agent",
+    outcome: "paused",
+    error: new Error(`request failed: ${url} ${headers}`),
+    history: [
+      {
+        role: "tool",
+        kind: "toolResult",
+        text: '{"password":"DEMO_VALUE","access_token":"DEMO_ACCESS","client_secret":987654,"safe":"keep"}',
+      },
+      { role: "assistant", kind: "text", text: `GET ${url}` },
+    ],
+  });
+  for (const surface of [failure.diagnostic, failure.digest, buildRetryPrompt("original", failure)]) {
+    assert.doesNotMatch(surface, /DEMO_(?:VALUE|ACCESS|URL|BEARER|BASIC)/);
+  }
+  assert.match(failure.digest, /Authorization: \[redacted\]/i);
+  assert.match(failure.digest, /"password":"\[redacted\]"/);
+  assert.match(failure.digest, /access_token=\[redacted\]/);
+  assert.match(failure.digest, /"client_secret":\[redacted\]/);
+  assert.doesNotMatch(failure.digest, /987654/);
+  assert.match(failure.digest, /"safe":"keep"/);
+  const persisted = sanitizePersistedAgentFailures([failure])[0];
+  assert.doesNotMatch(persisted.digest, /DEMO_(?:VALUE|ACCESS|URL|BEARER|BASIC)/);
+  const toolDigest = buildFailureDigest([{ role: "tool", kind: "toolResult", text: "z".repeat(1000) }]);
+  assert.ok(toolDigest.length < 300);
+});
+
 test("persisted failures are sanitized, deduplicated, hash-validated, and capped", () => {
   const hash = "a".repeat(64);
   const valid = {

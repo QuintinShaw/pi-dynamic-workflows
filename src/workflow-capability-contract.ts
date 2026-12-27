@@ -318,7 +318,7 @@ const capabilities: readonly CapabilityDescriptor[] = [
     signature: "agent(prompt, options?) => Promise<string | structured value | null>",
     optionShape: "agent-options",
     constraints: [
-      "recoverable failures return null after retries at the runWorkflow layer; a WorkflowManager host with the default-on autoResumeAgentFailures pauses for same-run retry instead, while turning it off preserves null",
+      "recoverable failures return null after retries at the runWorkflow layer; a WorkflowManager host with autoResumeAgentFailures enabled pauses for same-run retry instead, while the default off preserves null",
       "nonrecoverable failures throw",
       "schema noncompliance after bounded structured-output repair is nonrecoverable and bypasses agent retries",
       "per-agent retries override invocation retries; retries are floored and clamped to 0..3",
