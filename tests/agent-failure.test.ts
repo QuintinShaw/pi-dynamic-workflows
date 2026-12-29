@@ -96,13 +96,51 @@ test("failure digest redacts JSON credentials and URL query tokens before storag
   assert.match(failure.digest, /Authorization: \[redacted\]/i);
   assert.match(failure.digest, /"password":"\[redacted\]"/);
   assert.match(failure.digest, /access_token=\[redacted\]/);
-  assert.match(failure.digest, /"client_secret":\[redacted\]/);
+  assert.match(failure.digest, /"client_secret":"?\[redacted\]"?/);
   assert.doesNotMatch(failure.digest, /987654/);
   assert.match(failure.digest, /"safe":"keep"/);
   const persisted = sanitizePersistedAgentFailures([failure])[0];
   assert.doesNotMatch(persisted.digest, /DEMO_(?:VALUE|ACCESS|URL|BEARER|BASIC)/);
   const toolDigest = buildFailureDigest([{ role: "tool", kind: "toolResult", text: "z".repeat(1000) }]);
   assert.ok(toolDigest.length < 300);
+});
+
+test("failure digest redacts credentials inside nested serialized JSON before persistence and retry", () => {
+  const nestedBody = JSON.stringify({
+    body: JSON.stringify({
+      password: "DEMO_NESTED_PASSWORD",
+      access_token: "DEMO_NESTED_ACCESS",
+      safe: "keep-nested",
+    }),
+  });
+  const deeperBody = JSON.stringify({
+    payload: JSON.stringify({
+      request: JSON.stringify({ password: "DEMO_DEEP_PASSWORD", safe: "keep-deep" }),
+    }),
+  });
+  const failure = makeAgentFailure({
+    frameRunId: "run",
+    index: 0,
+    hash: "a".repeat(64),
+    kind: "agent",
+    outcome: "paused",
+    error: new Error("timed out"),
+    history: [
+      { role: "tool", kind: "toolResult", toolName: "read", text: nestedBody },
+      { role: "tool", kind: "toolResult", toolName: "read", text: deeperBody },
+      {
+        role: "assistant",
+        kind: "text",
+        text: 'request body = {\\"password\\":\\"DEMO_ESCAPED_PASSWORD\\"}',
+      },
+    ],
+  });
+  const persisted = sanitizePersistedAgentFailures([failure])[0];
+  for (const surface of [failure.digest, persisted.digest, buildRetryPrompt("original", failure)]) {
+    assert.doesNotMatch(surface, /DEMO_(?:NESTED|DEEP|ESCAPED)/);
+  }
+  assert.match(failure.digest, /keep-nested/);
+  assert.match(failure.digest, /keep-deep/);
 });
 
 test("persisted failures are sanitized, deduplicated, hash-validated, and capped", () => {

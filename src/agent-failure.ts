@@ -31,22 +31,47 @@ export function agentFailureKind(error: unknown): AgentFailureKind {
   return classifyConnectionFailure(error) ? "connection" : "agent";
 }
 
+const SENSITIVE_KEY_NAMES = [
+  "api key",
+  "access token",
+  "refresh token",
+  "id token",
+  "auth token",
+  "client secret",
+  "password",
+  "passwd",
+  "secret",
+  "token",
+  "authorization",
+];
+const SENSITIVE_KEY_SOURCE = SENSITIVE_KEY_NAMES.map((name) => name.replace(/ /g, "[-_ ]?")).join("|");
+const SENSITIVE_KEYS = new Set(SENSITIVE_KEY_NAMES.map((name) => name.replace(/ /g, "")));
+const MAX_JSON_DEPTH = 8;
+const QUOTED = String.raw`(\\*["'])`;
+
+function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEYS.has(key.toLowerCase().replace(/[-_\s]/g, ""));
+}
+
 function redactSensitiveText(value: string): string {
-  const key =
-    "api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|id[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|password|passwd|secret|token|authorization";
+  const quotedValue = new RegExp(
+    `${QUOTED}(${SENSITIVE_KEY_SOURCE})\\1(\\s*:\\s*)${QUOTED}(?:\\\\.|(?!\\4)[\\s\\S])*?\\4`,
+    "gi",
+  );
+  const quotedScalar = new RegExp(`${QUOTED}(${SENSITIVE_KEY_SOURCE})\\1(\\s*:\\s*)([^"'\\s,}\\]]+)`, "gi");
   return (
     value
       // URL query/fragment values, including tokens in otherwise useful URLs.
-      .replace(new RegExp(`([?&#](?:${key})=)[^&#\\s"'<>]*`, "gi"), "$1[redacted]")
-      // JSON/object string fields, including escaped values.
+      .replace(new RegExp(`([?&#](?:${SENSITIVE_KEY_SOURCE})=)[^&#\\s"'<>]*`, "gi"), "$1[redacted]")
+      // JSON/object string fields, including backslash-escaped values.
       .replace(
-        new RegExp(`(["'])(${key})\\1(\\s*:\\s*)(["'])(?:\\\\.|(?!\\4)[\\s\\S])*?\\4`, "gi"),
+        quotedValue,
         (_match, keyQuote, field, separator, valueQuote) =>
           `${keyQuote}${field}${keyQuote}${separator}${valueQuote}[redacted]${valueQuote}`,
       )
       // Quoted JSON keys with bare scalar values.
       .replace(
-        new RegExp(`(["'])(${key})\\1(\\s*:\\s*)([^"'\\s,}\\]]+)`, "gi"),
+        quotedScalar,
         (_match, keyQuote, field, separator) => `${keyQuote}${field}${keyQuote}${separator}[redacted]`,
       )
       // Authorization headers may put an arbitrary scheme before the credential.
@@ -56,10 +81,41 @@ function redactSensitiveText(value: string): string {
       )
       // Bare key/value or key: value forms, including bearer credentials.
       .replace(
-        new RegExp(`\\b(${key}|bearer)\\b(\\s*[:=]\\s*|\\s+)(?:"[^"]*"|'[^']*'|[^\\s,;&"'}]+)`, "gi"),
+        new RegExp(`\\b(${SENSITIVE_KEY_SOURCE}|bearer)\\b(\\s*[:=]\\s*|\\s+)(?:"[^"]*"|'[^']*'|[^\\s,;&"'}]+)`, "gi"),
         "$1$2[redacted]",
       )
   );
+}
+
+function sanitizeJsonValue(value: unknown, depth: number): unknown {
+  if (depth <= 0) return "[omitted]";
+  if (typeof value === "string") return sanitizeStructuredText(value, depth - 1);
+  if (Array.isArray(value)) return value.map((item) => sanitizeJsonValue(item, depth - 1));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        isSensitiveKey(key) ? "[redacted]" : sanitizeJsonValue(item, depth - 1),
+      ]),
+    );
+  }
+  return value;
+}
+
+function sanitizeStructuredText(value: string, depth: number): string {
+  if (depth <= 0) return "[omitted]";
+  const trimmed = value.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        return redactSensitiveText(String(JSON.stringify(sanitizeJsonValue(parsed, depth))));
+      }
+    } catch {
+      // Fall through to text-level redaction for malformed or non-JSON content.
+    }
+  }
+  return redactSensitiveText(value);
 }
 
 export function sanitizeFailureText(value: unknown, maxChars: number): string {
@@ -70,7 +126,7 @@ export function sanitizeFailureText(value: unknown, maxChars: number): string {
       return code < 32 || (code >= 127 && code <= 159) ? " " : ch;
     })
     .join("");
-  const text = redactSensitiveText(withoutControls)
+  const text = sanitizeStructuredText(withoutControls, MAX_JSON_DEPTH)
     .replace(/\r\n?/g, "\n")
     .replace(/\b(?:sk|ghp|github_pat|xox[baprs])-?[A-Za-z0-9_-]{12,}\b/g, "[redacted]")
     .replace(/\s+/g, " ")
