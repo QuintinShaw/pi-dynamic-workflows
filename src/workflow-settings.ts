@@ -74,6 +74,8 @@ export interface WorkflowSettings {
    * Unsupported hosts/builtins and conflicting tools fail. Recursion stays excluded.
    */
   providerMiddlewareExtensions?: string[];
+  /** Pause exhausted recoverable agents (default false); connection failures retry automatically when enabled. Global-only. */
+  autoResumeAgentFailures?: boolean;
 }
 
 export interface WorkflowSettingsStore {
@@ -120,8 +122,9 @@ export function getProjectLocalWorkflowSettingsPath(cwd: string): string {
  * the project-local in-repo file (`<cwd>/.pi/workflows/settings.json`), then
  * the per-project override under the workflow home's `projects/<key>/` — so a
  * repo can ship defaults while a user's own project override still wins.
- * `persistAgentSessions` is the exception: it is user-global only, so project
- * files cannot opt a user into writing full child transcripts to disk.
+ * `persistAgentSessions` and `autoResumeAgentFailures` are user-global only,
+ * so project files cannot change transcript persistence or opt users into
+ * unattended retries.
  */
 export function loadWorkflowSettings(settingsPathOrOptions?: string | WorkflowSettingsOptions): WorkflowSettings {
   const options = normalizeOptions(settingsPathOrOptions);
@@ -134,11 +137,19 @@ export function loadWorkflowSettings(settingsPathOrOptions?: string | WorkflowSe
   const projectSettings = projectPath ? readSettings(projectPath) : {};
   delete projectLocalSettings.persistAgentSessions;
   delete projectSettings.persistAgentSessions;
-  return {
-    ...globalSettings,
-    ...projectLocalSettings,
-    ...projectSettings,
-  };
+  delete projectLocalSettings.autoResumeAgentFailures;
+  delete projectSettings.autoResumeAgentFailures;
+  return { ...globalSettings, ...projectLocalSettings, ...projectSettings };
+}
+
+/** Read the global-only failure-auto-resume switch (default false). */
+export function loadAutoResumeAgentFailures(settingsPath?: string): boolean {
+  return readSettings(settingsPath ?? getWorkflowSettingsPath()).autoResumeAgentFailures ?? false;
+}
+
+/** Save the global-only failure-auto-resume switch without touching project overrides. */
+export function saveAutoResumeAgentFailures(enabled: boolean, settingsPath?: string): void {
+  saveWorkflowSettings({ autoResumeAgentFailures: enabled }, settingsPath);
 }
 
 /** True when a project file has an old persistAgentSessions: false opt-out, which is now ignored. */
@@ -252,6 +263,9 @@ function normalizeSettings(value: unknown): WorkflowSettings {
     settings.providerMiddlewareExtensions = raw.providerMiddlewareExtensions
       .filter((name): name is string => typeof name === "string" && name.trim().length > 0)
       .map((name) => name.trim());
+  }
+  if (typeof raw.autoResumeAgentFailures === "boolean") {
+    settings.autoResumeAgentFailures = raw.autoResumeAgentFailures;
   }
   return settings;
 }

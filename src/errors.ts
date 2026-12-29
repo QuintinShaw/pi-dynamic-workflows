@@ -2,6 +2,8 @@
  * Workflow-specific error types.
  */
 
+import type { PersistedAgentFailure } from "./agent-failure.js";
+
 /** Dependency-neutral diagnostic payload retained by capability contract failures. */
 export interface CapabilityErrorDiagnostic {
   code: string;
@@ -64,6 +66,8 @@ export enum WorkflowErrorCode {
   MODEL_SPAWN_REJECTED = "MODEL_SPAWN_REJECTED",
   /** Agent execution failed. */
   AGENT_EXECUTION_ERROR = "AGENT_EXECUTION_ERROR",
+  /** Structured transport/connection failure eligible for persistent backoff. */
+  AGENT_CONNECTION_FAILURE = "AGENT_CONNECTION_FAILURE",
   /** Run state persistence failed. */
   PERSISTENCE_ERROR = "PERSISTENCE_ERROR",
   /** Unknown error. */
@@ -78,11 +82,19 @@ export class WorkflowError extends Error {
   readonly details?: unknown;
   /** For PROVIDER_USAGE_LIMIT: the provider's human reset hint, e.g. "Resets in ~3h" (verbatim). */
   readonly resetHint?: string;
+  /** Safe failure record for same-run manual resume (never raw transcripts). */
+  readonly agentFailure?: PersistedAgentFailure;
 
   constructor(
     message: string,
     code: WorkflowErrorCode,
-    options: { recoverable?: boolean; agentLabel?: string; details?: unknown; resetHint?: string } = {},
+    options: {
+      recoverable?: boolean;
+      agentLabel?: string;
+      details?: unknown;
+      resetHint?: string;
+      agentFailure?: PersistedAgentFailure;
+    } = {},
   ) {
     super(message);
     this.name = "WorkflowError";
@@ -91,6 +103,7 @@ export class WorkflowError extends Error {
     this.agentLabel = options.agentLabel;
     this.details = options.details;
     this.resetHint = options.resetHint;
+    this.agentFailure = options.agentFailure;
   }
 }
 
@@ -184,6 +197,60 @@ export function isTimeoutError(error: unknown): boolean {
   return /\btimeout\b/i.test(error.message) || error.name === "TimeoutError";
 }
 
+const CONNECTION_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ECONNABORTED",
+  "APICONNECTIONERROR",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_DESTROYED",
+]);
+
+/** Classify a terminal assistant diagnostic, including the SDK's explicit transport failure type. */
+export function classifyAssistantDiagnosticFailure(diagnostic: unknown): { code: string } | undefined {
+  if (!diagnostic || typeof diagnostic !== "object" || Array.isArray(diagnostic)) return undefined;
+  const value = diagnostic as { type?: unknown; error?: unknown };
+  if (value.type === "provider_transport_failure") {
+    return classifyConnectionFailure(value.error) ?? { code: "PROVIDER_TRANSPORT_FAILURE" };
+  }
+  return classifyConnectionFailure(value.error);
+}
+
+/** Classify only structured transport failures (code/name/errno), never prose. */
+export function classifyConnectionFailure(error: unknown): { code: string } | undefined {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 5 && current; depth++) {
+    if (typeof current !== "object" || seen.has(current)) break;
+    seen.add(current);
+    const value = current as Record<string, unknown>;
+    for (const field of ["code", "errno", "name"] as const) {
+      let candidate: unknown;
+      try {
+        candidate = value[field];
+      } catch {
+        continue;
+      }
+      if (typeof candidate === "string" && CONNECTION_CODES.has(candidate.toUpperCase())) {
+        return { code: candidate };
+      }
+    }
+    try {
+      current = value.cause;
+    } catch {
+      break;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Wrap an unknown error into a WorkflowError with appropriate classification.
  */
@@ -195,6 +262,15 @@ export function wrapError(error: unknown, context?: { agentLabel?: string }): Wo
       error instanceof Error ? error.message : "Workflow was aborted",
       WorkflowErrorCode.WORKFLOW_ABORTED,
       { recoverable: true },
+    );
+  }
+
+  const connection = classifyConnectionFailure(error);
+  if (connection) {
+    return new WorkflowError(
+      error instanceof Error ? error.message : `Connection failed (${connection.code})`,
+      WorkflowErrorCode.AGENT_CONNECTION_FAILURE,
+      { recoverable: true, agentLabel: context?.agentLabel, details: { code: connection.code } },
     );
   }
 

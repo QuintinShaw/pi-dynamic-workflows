@@ -1005,6 +1005,7 @@ test(
           );
         },
       },
+      autoResumeAgentFailures: false,
     });
     const tool = createWorkflowTool({ cwd, manager });
     const script = `export const meta = { name: 'all_fail', description: 'all fail' }
@@ -1030,6 +1031,7 @@ test(
           );
         },
       },
+      autoResumeAgentFailures: false,
     });
     const tool = createWorkflowTool({ cwd, manager });
     const script = `export const meta = { name: 'all_fail_tui', description: 'all fail' }

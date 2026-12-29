@@ -8,6 +8,13 @@ import type { Node } from "acorn";
 import { parse } from "acorn";
 import type { TSchema } from "typebox";
 import { type AgentRunOptions, WorkflowAgent, type WorkflowAgentOptions } from "./agent.js";
+import {
+  agentFailureKind,
+  buildRetryPrompt,
+  makeAgentFailure,
+  type PersistedAgentFailure,
+  WorkflowAgentFailureSuspensionError,
+} from "./agent-failure.js";
 import type { AgentHistoryEntry } from "./agent-history.js";
 import {
   type AgentDefinition,
@@ -155,6 +162,8 @@ export interface SharedRuntime {
   activeCheckpointId: string | null;
   /** Persisted response currently being consumed by exactly one checkpoint in the run tree. */
   activeCheckpointResponse: WorkflowCheckpoint | null;
+  /** An accepted unresolved-agent pause must not be swallowed into a result. */
+  agentFailureSuspension?: WorkflowAgentFailureSuspensionError;
   /** Every durable checkpoint ID encountered across outer and nested workflow frames. */
   seenCheckpointIds: Set<string>;
   /** A durably accepted suspension cannot be swallowed into a successful run. */
@@ -284,6 +293,12 @@ export interface WorkflowRunOptions extends WorkflowAgentOptions {
    * to the start-time scan (#231 R22).
    */
   resumeJournal?: Map<string, JournalEntry>;
+  /** Resume: unresolved failed calls to retry with bounded prior-attempt context. */
+  retryFailedAgents?: PersistedAgentFailure[];
+  /** Default false: exhausted recoverable failures pause instead of returning null. */
+  autoResumeAgentFailures?: boolean;
+  /** Report a persisted unresolved failure (paused, failed, or completed-partial). */
+  onAgentFailure?: (failure: PersistedAgentFailure) => void;
   /** Resume: the run being resumed (informational; enables resume mode). */
   resumeFromRunId?: string;
   /**
@@ -856,9 +871,13 @@ export async function runWorkflow<T = unknown>(
     // Per-FRAME hook (not a run-tree counter — a sibling frame's miss must not
     // advance this frame's parent's boundary, #231 R5): lets an awaiting
     // parent learn THIS child re-ran calls live across an internal gap/edit.
-    // Replay-completed only: prefix reads neither state.gaps nor the hook, so
-    // both stay unallocated/unfired there (base allocated nothing).
-    if (resolvedResumeMode === "replay-completed") {
+    // Replay-completed always propagates. An agent-failure retry is also
+    // conservative in prefix mode, so stale parent downstream after the child
+    // does not replay; ordinary prefix keeps its legacy one-way boundary.
+    if (
+      resolvedResumeMode === "replay-completed" ||
+      (options.resumeJournal !== undefined && (options.retryFailedAgents?.length ?? 0) > 0)
+    ) {
       try {
         options.onJournalMiss?.();
       } catch {
@@ -1015,6 +1034,7 @@ export async function runWorkflow<T = unknown>(
 
   const throwIfAborted = () => {
     if (!options.signal?.aborted && shared.checkpointSuspension) throw shared.checkpointSuspension;
+    if (!options.signal?.aborted && shared.agentFailureSuspension) throw shared.agentFailureSuspension;
     if (isAborted()) {
       throw new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, { recoverable: true });
     }
@@ -1215,9 +1235,16 @@ export async function runWorkflow<T = unknown>(
     // Capture before limiter admission: a later parallel thread may set the barrier.
     const replayBarrier = shared.resumeBarrierReached;
     const cached = agentOptions.thread ? undefined : options.resumeJournal?.get(deltaKey);
+    const retryFailure = options.retryFailedAgents?.find((failure) => failure.callId === deltaKey);
+    const retryingFailure = retryFailure !== undefined && retryFailure.hash === callHash;
     const hashMatches = cached != null && cached.hash === callHash;
     const cachedEmptyOutput = hashMatches && isEmptyTextAgentResult(cached.result, agentOptions.schema);
+    // A forced retry is a replay gap: its sequential downstream must rerun live
+    // instead of reusing results computed with the failed result. In
+    // replay-completed mode, same-window siblings remain eligible when safe.
+    if (retryingFailure && hashMatches) noteJournalMiss(callIndex, null, replayGen);
     if (
+      !retryingFailure &&
       !shared.resumeBarrierReached &&
       hashMatches &&
       !cachedEmptyOutput &&
@@ -1302,6 +1329,10 @@ export async function runWorkflow<T = unknown>(
       const timeout = agentOptions.timeoutMs !== undefined ? agentOptions.timeoutMs : agentTimeoutMs;
       const retryAttempts = normalizeAgentRetries(agentOptions.retries ?? options.agentRetries ?? 0);
       const maxAttempts = retryAttempts + 1;
+      // The retry context changes the delivered prompt but deliberately NOT callHash:
+      // replay identity remains the original logical call, and the summary is local data.
+      const effectivePrompt = retryingFailure ? buildRetryPrompt(prompt, retryFailure) : prompt;
+      let lastHistory: AgentHistoryEntry[] = [];
 
       // Requested isolation is mandatory for this call; retained trees belong
       // to their original execution, not a later retry/resume.
@@ -1348,6 +1379,7 @@ export async function runWorkflow<T = unknown>(
         });
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           const attemptUsage = usageTracker.startAttempt();
+          lastHistory = [];
           const finalizeAttemptUsage = () => attemptUsage.commitTerminalUsage();
           pendingUsageFinalizers.add(finalizeAttemptUsage);
           const externalSignal = options.signal;
@@ -1382,7 +1414,7 @@ export async function runWorkflow<T = unknown>(
               onRunFatal = () => agentController.abort();
               shared.runFatalController.signal.addEventListener("abort", onRunFatal, { once: true });
             }
-            runPromise = agentRunner.run(prompt, {
+            runPromise = agentRunner.run(effectivePrompt, {
               label,
               // Identifiable name for persisted sessions (persistAgentSessions).
               sessionName: agentOptions.thread
@@ -1449,6 +1481,7 @@ export async function runWorkflow<T = unknown>(
                 options.onAgentSession?.({ callId: deltaKey, sessionId, sessionFile });
               },
               onHistory: (history: AgentHistoryEntry[]) => {
+                lastHistory = history;
                 if (shared.agentCallbacksClosed) return;
                 options.onAgentHistory?.({ id: deltaKey, label, phase: assignedPhase, history });
               },
@@ -1582,17 +1615,57 @@ export async function runWorkflow<T = unknown>(
               recoverable: workflowError.recoverable,
             });
 
+            const autoPause = options.autoResumeAgentFailures === true;
             if (workflowError.recoverable) {
               if (cancelled) {
                 log(`agent "${label}" cancelled: ${workflowError.code} ${workflowError.message}`);
                 return null;
               }
+              const failure = makeAgentFailure({
+                frameRunId: runId,
+                index: callIndex,
+                hash: callHash,
+                kind: agentFailureKind(workflowError),
+                outcome: autoPause ? "paused" : "partial",
+                error: workflowError,
+                history: lastHistory,
+              });
+              options.onAgentFailure?.(failure);
               log(
                 `agent "${label}" exhausted ${maxAttempts} attempt${maxAttempts === 1 ? "" : "s"}: ${workflowError.code} ${workflowError.message}`,
               );
+              if (autoPause) {
+                const suspension = new WorkflowAgentFailureSuspensionError(failure);
+                shared.agentFailureSuspension ??= suspension;
+                throw suspension;
+              }
               return null;
             }
-            throw workflowError;
+            const durableFailure =
+              workflowError.code !== WorkflowErrorCode.PROVIDER_USAGE_LIMIT &&
+              workflowError.code !== WorkflowErrorCode.WORKFLOW_ABORTED &&
+              workflowError.code !== WorkflowErrorCode.AGENT_ABORTED &&
+              workflowError.code !== WorkflowErrorCode.TOKEN_BUDGET_EXHAUSTED &&
+              workflowError.code !== WorkflowErrorCode.AGENT_LIMIT_EXCEEDED;
+            const failure = durableFailure
+              ? makeAgentFailure({
+                  frameRunId: runId,
+                  index: callIndex,
+                  hash: callHash,
+                  kind: agentFailureKind(workflowError),
+                  outcome: "failed",
+                  error: workflowError,
+                  history: lastHistory,
+                })
+              : undefined;
+            if (failure) options.onAgentFailure?.(failure);
+            throw new WorkflowError(workflowError.message, workflowError.code, {
+              recoverable: workflowError.recoverable,
+              agentLabel: workflowError.agentLabel,
+              details: workflowError.details,
+              resetHint: workflowError.resetHint,
+              agentFailure: failure,
+            });
           } finally {
             pendingUsageFinalizers.delete(finalizeAttemptUsage);
             // Drop this attempt's abort listeners so they don't accrue one entry
@@ -1643,6 +1716,7 @@ export async function runWorkflow<T = unknown>(
               return await thunk();
             } catch (error) {
               if (error instanceof WorkflowCheckpointSuspensionError) throw error;
+              if (error instanceof WorkflowAgentFailureSuspensionError) throw error;
               if (isAborted()) throw error;
               const workflowError = wrapError(error);
               // Non-recoverable failures (token budget / agent limit exhausted) must
@@ -1693,6 +1767,7 @@ export async function runWorkflow<T = unknown>(
                 throwIfAborted();
               } catch (error) {
                 if (error instanceof WorkflowCheckpointSuspensionError) throw error;
+                if (error instanceof WorkflowAgentFailureSuspensionError) throw error;
                 if (isAborted()) throw error;
                 const workflowError = wrapError(error);
                 // Non-recoverable failures halt the whole run (see parallel()).
@@ -1854,19 +1929,18 @@ export async function runWorkflow<T = unknown>(
       // promise: any wrapper adds a microtask tick between the child settling
       // and this frame resuming, and that tick is itself observable — it
       // flips the race between a microtask-deferred dispatch inside the
-      // child and this frame's post-child call (#231 R12 F1). No mode
-      // predicate is needed: in prefix the miss hook never fires (it is
-      // replay-completed-gated at noteJournalMiss), so the advance is a
-      // no-op there; in a fresh start that merely DECLARED replay-completed
-      // the hook DOES fire and the advance does write firstEdit, but with
-      // no journal the write is dead in effect — the reads that can change
-      // behavior are gated by a cached entry, and the propagation read's
-      // false branch (prefixIntact) yields the same undefined journal
-      // either way — so the live execution stays observably identical to
-      // prefix (invariant: a start-time declaration must not change the live
-      // execution).
+      // child and this frame's post-child call (#231 R12 F1). In
+      // replay-completed it advances firstEdit; in prefix the hook fires only
+      // for agent-failure retries and advances firstMiss to rerun parent
+      // downstream, preserving the ordinary-prefix one-way boundary. A fresh
+      // live run has no cached entries, so these updates change nothing.
       const advanceForChildMisses = () => {
-        if (childOwnMisses > 0) state.firstEdit = Math.min(state.firstEdit, state.callSeq);
+        if (childOwnMisses <= 0) return;
+        if (resolvedResumeMode === "replay-completed") {
+          state.firstEdit = Math.min(state.firstEdit, state.callSeq);
+        } else if ((options.retryFailedAgents?.length ?? 0) > 0) {
+          state.firstMiss = Math.min(state.firstMiss, state.callSeq);
+        }
       };
       let child: Awaited<typeof childRun>;
       try {
@@ -2241,7 +2315,7 @@ export async function runWorkflow<T = unknown>(
     const result = await new vm.Script(wrapped, { filename: `${meta.name || "workflow"}.js` }).runInContext(context);
     // Even a script-level catch must not convert an accepted durable pause to
     // completion. External cancellation retains priority over suspension.
-    if (shared.checkpointSuspension) throwIfAborted();
+    if (shared.checkpointSuspension || shared.agentFailureSuspension) throwIfAborted();
 
     // Persist logs
     const logFile = logger.persist();
@@ -2291,7 +2365,9 @@ export async function runWorkflow<T = unknown>(
     // (double-paid) on resume. The finally drain below waits them out so their
     // results journal for free before the suspension propagates.
     const isCheckpointSuspension = shared.checkpointSuspension !== undefined && error === shared.checkpointSuspension;
-    if (isTopLevelRun && !isCheckpointSuspension) {
+    const isAgentFailureSuspension =
+      shared.agentFailureSuspension !== undefined && error === shared.agentFailureSuspension;
+    if (isTopLevelRun && !isCheckpointSuspension && !isAgentFailureSuspension) {
       // Notify the host before the cooperative drain below. A pause/stop can be
       // requested while siblings settle, but it must not erase a provider-limit
       // error that had already escaped this top-level workflow.

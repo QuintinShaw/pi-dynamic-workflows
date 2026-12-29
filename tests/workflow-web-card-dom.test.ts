@@ -60,9 +60,11 @@ function assertProtocol(message: unknown): void {
       return;
     case "pause":
     case "stop":
-    case "restart":
+    case "resume":
     case "save":
       assert.ok(id(m.runId), `${m.type} names a run`);
+      return;
+    case "toggleAutoResume":
       return;
     case "deleteSaved":
       assert.ok(id(m.key));
@@ -245,9 +247,10 @@ test("holding a destructive key does not confirm it: a repeat never acts", async
     card.press("x");
     assert.deepEqual(card.calls, ["stop:run-1"], "a fresh x confirms");
 
-    // A held p, r or s opens nothing and restarts nothing; a held Esc does not close the card.
+    // A held p, r, a or s opens nothing and acts on nothing; a held Esc does not close the card.
     card.press("p", { repeat: true });
     card.press("r", { repeat: true });
+    card.press("a", { repeat: true });
     card.press("s", { repeat: true });
     assert.deepEqual(card.calls, ["stop:run-1"]);
     assert.ok(card.$(".wf-confirm[hidden]"));
@@ -409,6 +412,23 @@ test("selection follows the row, not its index, when a background run is added a
     assert.match(card.$(".wf-row.sel")?.textContent ?? "", /nightly/, "still on nightly");
     card.press("Enter");
     assert.equal(card.view().kind, "saved");
+  } finally {
+    await card.close();
+  }
+});
+
+test("r resumes the selected run, while u no longer acts", async () => {
+  const manager = fakeManager();
+  const run = manager.runs[0];
+  assert.ok(run);
+  run.status = "paused";
+  const card = mount({ manager });
+  try {
+    assert.match(card.$(".wf-row.sel")?.textContent ?? "", /audit/);
+    card.press("r");
+    assert.deepEqual(card.calls, ["resume:run-1"]);
+    card.press("u");
+    assert.deepEqual(card.calls, ["resume:run-1"]);
   } finally {
     await card.close();
   }
