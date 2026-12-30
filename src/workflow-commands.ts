@@ -5,6 +5,7 @@
 
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import {
+  fmtElapsed,
   fmtFull,
   fmtTokenSegment,
   recomputeWorkflowSnapshot,
@@ -50,9 +51,10 @@ function oneLineProgress(snapshot: WorkflowSnapshot): string {
   const running = snapshot.agents.filter((a) => a.status === "running").length;
   const errs = snapshot.agents.filter((a) => a.status === "error").length;
   const phase = snapshot.currentPhase ? ` · ${snapshot.currentPhase}` : "";
+  const elapsed = snapshot.startedAtMs === undefined ? "" : ` · ⏱ ${fmtElapsed(Date.now() - snapshot.startedAtMs)}`;
   return `◆ ${snapshot.name}: ${done}/${total} done${running ? `, ${running} running` : ""}${
     errs ? `, ${errs} err` : ""
-  }${phase}`;
+  }${phase}${elapsed}`;
 }
 
 /**
@@ -74,12 +76,17 @@ function watchRun(manager: WorkflowManager, pi: ExtensionAPI, ctx: ExtensionComm
     if (!e || e.runId === id) update();
   };
   let settled = false;
+  // Elapsed time advances between progress events, so the watcher refreshes
+  // its status line once a second while the run is live.
+  const ticker = setInterval(update, 1000);
+  (ticker as { unref?: () => void }).unref?.();
   const progressEvents = ["agentStart", "agentEnd", "phase", "log", "tokenUsage"];
   const finalEvents = ["complete", "error", "stopped", "paused", "deleted"];
   const finish = (e: { runId?: string }) => {
     if (e && e.runId !== id) return;
     if (settled) return;
     settled = true;
+    clearInterval(ticker);
     for (const ev of progressEvents) manager.off(ev, onEvent);
     for (const ev of finalEvents) manager.off(ev, finish);
     try {

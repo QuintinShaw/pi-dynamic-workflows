@@ -52,6 +52,12 @@ export interface WorkflowSnapshot {
   runningCount: number;
   doneCount: number;
   errorCount: number;
+  /**
+   * Epoch ms when the current execution started (fresh at launch and at each
+   * resume). Lets live surfaces tick an elapsed-time counter; absent on
+   * snapshots reconstructed from persisted history.
+   */
+  startedAtMs?: number;
   durationMs?: number;
   result?: unknown;
   tokenUsage?: {
@@ -164,6 +170,22 @@ export function fmtTokenSegment(
 export function fmtCost(cost: number): string {
   if (cost > 0 && cost < 0.0001) return "<$0.0001";
   return `$${cost.toFixed(cost >= 0.01 ? 2 : 4)}`;
+}
+
+/**
+ * Compact elapsed-time cell for live surfaces: "42s", "1m02s", "1h02m".
+ * Negative and non-finite input clamps to "0s" so clock skew never renders a
+ * bogus counter.
+ */
+export function fmtElapsed(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  const totalSeconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes === 0) return `${seconds}s`;
+  if (minutes < 60) return `${minutes}m${String(seconds).padStart(2, "0")}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
 }
 
 /** Full (non-compact) number style for print/text surfaces: locale-grouped digits. */
@@ -305,6 +327,30 @@ export function createToolUpdateWorkflowDisplay(
   const widget = ctx ? createWidgetWorkflowDisplay(ctx, options) : undefined;
   const streamToolUpdates = options.streamToolUpdates ?? !ctx?.hasUI;
 
+  // A live foreground run re-emits once a second so the elapsed clock in the
+  // streamed tool text advances even when no agent event fires (a long tool
+  // call inside a subagent is silent). Started only when the snapshot carries
+  // a start time and no final duration; unref'd and cleared on complete/clear.
+  let ticker: ReturnType<typeof setInterval> | undefined;
+  let live: WorkflowSnapshot | undefined;
+  const stopTicker = () => {
+    if (ticker) {
+      clearInterval(ticker);
+      ticker = undefined;
+    }
+  };
+  const syncTicker = (snapshot: WorkflowSnapshot) => {
+    if (snapshot.durationMs !== undefined || snapshot.startedAtMs === undefined) {
+      stopTicker();
+      return;
+    }
+    if (ticker) return;
+    ticker = setInterval(() => {
+      if (live) emit(live, false);
+    }, 1000);
+    (ticker as { unref?: () => void }).unref?.();
+  };
+
   const emit = (snapshot: WorkflowSnapshot, completed = false) => {
     if (streamToolUpdates) {
       onUpdate?.({
@@ -318,12 +364,18 @@ export function createToolUpdateWorkflowDisplay(
 
   return {
     update(snapshot) {
+      live = snapshot;
       emit(snapshot, false);
+      syncTicker(snapshot);
     },
     complete(snapshot) {
+      live = undefined;
+      stopTicker();
       emit(snapshot, true);
     },
     clear() {
+      live = undefined;
+      stopTicker();
       widget?.clear();
     },
   };
@@ -348,6 +400,7 @@ export function renderWorkflowLines(
   snapshot: WorkflowSnapshot,
   options: WorkflowDisplayOptions = {},
   theme: ThemeLike = NO_THEME,
+  now: number = Date.now(),
 ): string[] {
   // A non-positive cap falls back to the default (mirrors clampMaxAgents in
   // the task panel): slice(-0) === slice(0) would otherwise render ALL agents
@@ -368,8 +421,14 @@ export function renderWorkflowLines(
   const costInfo = usage?.cost ? ` · ${fmtCost(usage.cost)}` : "";
   const segment = fmtTokenSegment(tokenFigures(usage), fmtFull);
   const tokenInfo = `${segment ? ` · ${segment}` : ""}${costInfo}`;
+  // Live elapsed ticks from the execution start and stops showing the moment a
+  // final durationMs lands, so a finished run never keeps counting in history.
+  const elapsed =
+    snapshot.durationMs === undefined && snapshot.startedAtMs !== undefined
+      ? ` · ⏱ ${fmtElapsed(now - snapshot.startedAtMs)}`
+      : "";
   const lines = [
-    `${theme.bold(`◆ Workflow: ${snapshot.name}`)} (${snapshot.doneCount}/${snapshot.agentCount} done${state}${tokenInfo})`,
+    `${theme.bold(`◆ Workflow: ${snapshot.name}`)} (${snapshot.doneCount}/${snapshot.agentCount} done${state}${tokenInfo}${elapsed})`,
   ];
 
   const phaseNames = snapshot.phases.length
@@ -436,14 +495,18 @@ export function renderWorkflowLines(
   return lines;
 }
 
-export function renderWorkflowText(snapshot: WorkflowSnapshot, completedOrStatus: boolean | RunStatus = false): string {
+export function renderWorkflowText(
+  snapshot: WorkflowSnapshot,
+  completedOrStatus: boolean | RunStatus = false,
+  now: number = Date.now(),
+): string {
   const header =
     typeof completedOrStatus === "string"
       ? `Workflow ${completedOrStatus}`
       : completedOrStatus
         ? "Workflow completed"
         : "Workflow running";
-  return [header, ...renderWorkflowLines(snapshot)].join("\n");
+  return [header, ...renderWorkflowLines(snapshot, {}, undefined, now)].join("\n");
 }
 
 function statusLine(snapshot: WorkflowSnapshot, completed: boolean): string {

@@ -7524,3 +7524,104 @@ test(
     assert.match(resumePreview(reverted), /reuse 2, execute 0/);
   }),
 );
+
+test(
+  "live snapshots carry startedAtMs so elapsed time can render",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({ cwd, agent: fakeAgent({ input: 1, output: 1, total: 2 }) });
+    let seen: number | undefined;
+    await manager.runSync(oneAgentScript, undefined, {
+      onProgress: (snapshot) => {
+        if (snapshot.startedAtMs !== undefined) seen ??= snapshot.startedAtMs;
+      },
+    });
+    assert.ok(typeof seen === "number", "foreground progress snapshots must expose startedAtMs");
+    assert.ok(seen > Date.now() - 60_000 && seen <= Date.now(), "startedAtMs is a live epoch-ms timestamp");
+  }),
+);
+
+test(
+  "background runs expose startedAtMs on the live snapshot",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({ cwd, agent: fakeAgent({ input: 1, output: 1, total: 2 }) });
+    const { runId, promise } = manager.startInBackground(oneAgentScript);
+    const snapshot = manager.getSnapshot(runId);
+    assert.ok(typeof snapshot?.startedAtMs === "number", "background snapshot must expose startedAtMs");
+    assert.ok(snapshot.startedAtMs <= Date.now(), "start is not in the future");
+    manager.stop(runId);
+    await promise.catch(() => undefined);
+  }),
+);
+
+test(
+  "terminal transitions finalize the live snapshot durationMs so elapsed stops growing",
+  withTempCwd(async (cwd) => {
+    const { renderWorkflowLines } = await import("../src/display.js");
+
+    // Completed: a later /workflows status call renders identically — no clock.
+    const manager = new WorkflowManager({ cwd, agent: fakeAgent({ input: 1, output: 1, total: 2 }) });
+    await manager.runSync(oneAgentScript);
+    const completedId = manager.listRuns()[0]?.runId;
+    const completed = manager.getSnapshot(completedId);
+    assert.ok(completed, "completed run snapshot stays readable in memory");
+    assert.equal(typeof completed.durationMs, "number", "completion stamps durationMs on the snapshot");
+    const atQuery = renderWorkflowLines(completed, {}, undefined, Date.now()).join("\n");
+    const later = renderWorkflowLines(completed, {}, undefined, Date.now() + 5_000).join("\n");
+    assert.equal(atQuery, later, "later status queries render the same text");
+    assert.ok(!atQuery.includes("⏱"), "a completed snapshot renders no live elapsed clock");
+
+    // Failed: the catch tail finalizes the snapshot too.
+    const failing = new WorkflowManager({
+      cwd,
+      agent: {
+        async run() {
+          throw new WorkflowError("boom", WorkflowErrorCode.AGENT_FAILED, { recoverable: false });
+        },
+      },
+    });
+    failing.on("error", () => {});
+    await assert.rejects(() =>
+      failing.runSync(`export const meta = { name: 'fail_now', description: 'x' }
+await agent('x')
+return 'nope'`),
+    );
+    const failedId = failing.listRuns()[0]?.runId;
+    const failed = failing.getSnapshot(failedId);
+    assert.equal(typeof failed?.durationMs, "number", "failure stamps durationMs on the snapshot");
+    assert.ok(
+      !renderWorkflowLines(failed, {}, undefined, Date.now() + 60_000)
+        .join("\n")
+        .includes("⏱"),
+      "a failed snapshot renders no live elapsed clock",
+    );
+
+    // Paused and stopped: the snapshot freezes at the transition.
+    let release: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stopping = new WorkflowManager({
+      cwd,
+      agent: {
+        async run() {
+          await blocked;
+          return "done";
+        },
+      },
+    });
+    const { runId, promise } = stopping.startInBackground(oneAgentScript);
+    while (!stopping.getRun(runId)?.snapshot.agents.length) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    assert.equal(stopping.pause(runId), true);
+    assert.equal(typeof stopping.getSnapshot(runId)?.durationMs, "number", "pause freezes durationMs on the snapshot");
+    assert.equal(stopping.stop(runId), true);
+    assert.equal(
+      typeof stopping.getSnapshot(runId)?.durationMs,
+      "number",
+      "stop keeps a finalized durationMs on the snapshot",
+    );
+    release?.();
+    await promise.catch(() => undefined);
+  }),
+);

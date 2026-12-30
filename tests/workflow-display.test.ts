@@ -999,3 +999,83 @@ describe("fmtTokenSegment estimate marking (#209)", () => {
     assert.equal(aggregate.estimated, true, "one estimated agent flags the phase aggregate");
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Live elapsed time
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("fmtElapsed", () => {
+  it("formats sub-minute, minute, and hour durations compactly", async () => {
+    const { fmtElapsed } = await loadDisplay();
+    assert.equal(fmtElapsed(0), "0s");
+    assert.equal(fmtElapsed(999), "0s");
+    assert.equal(fmtElapsed(42_000), "42s");
+    assert.equal(fmtElapsed(62_000), "1m02s");
+    assert.equal(fmtElapsed(3_599_000), "59m59s");
+    assert.equal(fmtElapsed(3_600_000), "1h00m");
+    assert.equal(fmtElapsed(3_723_000), "1h02m");
+  });
+
+  it("clamps negative and non-finite input to 0s", async () => {
+    const { fmtElapsed } = await loadDisplay();
+    assert.equal(fmtElapsed(-5_000), "0s");
+    assert.equal(fmtElapsed(Number.NaN), "0s");
+    assert.equal(fmtElapsed(Number.POSITIVE_INFINITY), "0s");
+  });
+});
+
+describe("renderWorkflowLines elapsed time", () => {
+  it("shows elapsed time in the header for a live snapshot with startedAtMs", async () => {
+    const { createWorkflowSnapshot, renderWorkflowLines } = await loadDisplay();
+    const snap = createWorkflowSnapshot(fakeMeta("slow-wf"));
+    snap.startedAtMs = 1_000_000;
+    snap.agents = [agent(1, "a1", "running", "Research")] as never[];
+    const text = renderWorkflowLines(snap, {}, undefined, 1_102_000).join("\n");
+    assert.ok(text.includes("1m42s"), `header should show elapsed (got: ${text.split("\n")[0]})`);
+  });
+
+  it("does not show live elapsed once the run carries a final durationMs", async () => {
+    const { createWorkflowSnapshot, renderWorkflowLines } = await loadDisplay();
+    const snap = createWorkflowSnapshot(fakeMeta("done-wf"));
+    snap.startedAtMs = 1_000_000;
+    snap.durationMs = 62_000;
+    const text = renderWorkflowLines(snap, {}, undefined, 9_999_000).join("\n");
+    assert.ok(!text.includes("1m42s"), "finished snapshot must not render live elapsed");
+    assert.ok(!text.includes("8m"), "does not tick past completion");
+  });
+
+  it("omits elapsed when startedAtMs is absent", async () => {
+    const { createWorkflowSnapshot, renderWorkflowLines } = await loadDisplay();
+    const text = renderWorkflowLines(createWorkflowSnapshot(fakeMeta("x")), {}, undefined, 5_000).join("\n");
+    assert.ok(!text.includes("⏱"), "no clock glyph without a start time");
+  });
+});
+
+describe("createToolUpdateWorkflowDisplay live tick", () => {
+  it("re-emits on the tick while a live snapshot carries startedAtMs, and stops at complete", async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const { createWorkflowSnapshot, createToolUpdateWorkflowDisplay } = await loadDisplay();
+    const onUpdate = mock.fn();
+    const display = createToolUpdateWorkflowDisplay(onUpdate, undefined, { streamToolUpdates: true });
+    const snap = createWorkflowSnapshot(fakeMeta("live-wf"));
+    snap.startedAtMs = Date.now() - 60_000;
+    display.update(snap);
+    assert.equal(onUpdate.mock.callCount(), 1, "update emits immediately");
+    t.mock.timers.tick(3000);
+    assert.equal(onUpdate.mock.callCount(), 4, "each second re-emits so elapsed keeps ticking");
+    display.complete({ ...snap, durationMs: 61_000 });
+    const settled = onUpdate.mock.callCount();
+    t.mock.timers.tick(3000);
+    assert.equal(onUpdate.mock.callCount(), settled, "complete clears the ticker");
+  });
+
+  it("does not schedule a ticker for snapshots without a live start time", async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const { createWorkflowSnapshot, createToolUpdateWorkflowDisplay } = await loadDisplay();
+    const onUpdate = mock.fn();
+    const display = createToolUpdateWorkflowDisplay(onUpdate, undefined, { streamToolUpdates: true });
+    display.update(createWorkflowSnapshot(fakeMeta("static-wf")));
+    t.mock.timers.tick(3000);
+    assert.equal(onUpdate.mock.callCount(), 1, "no start time, no ticking");
+  });
+});

@@ -1163,3 +1163,53 @@ test("/workflows save rejects Pi interactive-only command names before persisten
     assert.match(notified[0].message, new RegExp(`/${name}.*reserved by Pi`));
   }
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// live elapsed time in the watch status line
+// ═══════════════════════════════════════════════════════════════════════════
+
+test("/workflows status live line shows elapsed time and refreshes on a tick", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const startedAtMs = Date.now() - 62_000;
+  const snapshot = {
+    name: "demo",
+    phases: ["Run"],
+    currentPhase: "Run",
+    logs: [],
+    agents: [{ id: 1, label: "a", status: "running", prompt: "x" }],
+    agentCount: 1,
+    runningCount: 1,
+    doneCount: 0,
+    errorCount: 0,
+    startedAtMs,
+  };
+  const manager: any = new EventEmitter();
+  manager.getRun = (id: string) => (id === "run-1" ? { runId: "run-1", status: "running", snapshot } : undefined);
+  manager.getSnapshot = () => null;
+  manager.listRuns = () => [];
+
+  const statusLine: Array<string | undefined> = [];
+  let handler: ((a: string, c: any) => Promise<void>) | undefined;
+  const pi: any = {
+    getCommands: () => [],
+    registerCommand: (_n: string, o: any) => {
+      handler = o.handler;
+    },
+    sendMessage: async () => {},
+  };
+  registerWorkflowCommands(pi as unknown as ExtensionAPI, manager as unknown as WorkflowManager);
+  const ctx = { ui: { notify: () => {}, setStatus: (_k: string, text?: string) => statusLine.push(text) } };
+
+  await handler?.("status run-1", ctx);
+  assert.ok(
+    statusLine.some((line) => typeof line === "string" && line.includes("⏱ 1m0")),
+    `live status line should carry elapsed time (got: ${JSON.stringify(statusLine)})`,
+  );
+  const before = statusLine.length;
+  t.mock.timers.tick(1000);
+  assert.ok(statusLine.length > before, "the watch tick refreshes the status line so elapsed advances");
+  manager.emit("complete", { runId: "run-1" });
+  const settled = statusLine.length;
+  t.mock.timers.tick(3000);
+  assert.equal(statusLine.length, settled, "completion clears the ticker");
+});

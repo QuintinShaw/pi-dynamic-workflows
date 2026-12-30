@@ -934,7 +934,9 @@ return 'never reaches agents'`;
       ),
     );
     const updatesAtThrow = updates.length;
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // Wait past one 1s elapsed-tick: the live ticker must have been cleared on
+    // the exceptional exit, not just silenced inside the coalesce window.
+    await new Promise((resolve) => setTimeout(resolve, 1300));
     assert.equal(updates.length, updatesAtThrow, "no stray render after the tool already rejected");
   }),
 );
@@ -968,8 +970,10 @@ return 'unreachable'`;
         undefined,
       ),
     );
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.ok(updates.length >= 1, "the pending coalesced frame was flushed (rendered) on the error path");
+    const updatesAtThrow = updates.length;
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    assert.ok(updatesAtThrow >= 1, "the pending coalesced frame was flushed (rendered) on the error path");
+    assert.equal(updates.length, updatesAtThrow, "no stray render after the non-abort error rethrow");
   }),
 );
 
