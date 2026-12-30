@@ -7524,3 +7524,31 @@ test(
     assert.match(resumePreview(reverted), /reuse 2, execute 0/);
   }),
 );
+
+test(
+  "live snapshots carry startedAtMs so elapsed time can render",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({ cwd, agent: fakeAgent({ input: 1, output: 1, total: 2 }) });
+    let seen: number | undefined;
+    await manager.runSync(oneAgentScript, undefined, {
+      onProgress: (snapshot) => {
+        if (snapshot.startedAtMs !== undefined) seen ??= snapshot.startedAtMs;
+      },
+    });
+    assert.ok(typeof seen === "number", "foreground progress snapshots must expose startedAtMs");
+    assert.ok(seen > Date.now() - 60_000 && seen <= Date.now(), "startedAtMs is a live epoch-ms timestamp");
+  }),
+);
+
+test(
+  "background runs expose startedAtMs on the live snapshot",
+  withTempCwd(async (cwd) => {
+    const manager = new WorkflowManager({ cwd, agent: fakeAgent({ input: 1, output: 1, total: 2 }) });
+    const { runId, promise } = manager.startInBackground(oneAgentScript);
+    const snapshot = manager.getSnapshot(runId);
+    assert.ok(typeof snapshot?.startedAtMs === "number", "background snapshot must expose startedAtMs");
+    assert.ok(snapshot.startedAtMs <= Date.now(), "start is not in the future");
+    manager.stop(runId);
+    await promise.catch(() => undefined);
+  }),
+);

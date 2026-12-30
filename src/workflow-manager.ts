@@ -752,6 +752,7 @@ export class WorkflowManager extends EventEmitter {
     const lease = this.persistence.acquireRunLease(runId);
     if (!lease) throw new Error(`Could not acquire workflow run lease for ${runId}`);
 
+    const startedAt = new Date();
     const managed: ManagedRun = {
       runId,
       status: "running",
@@ -765,9 +766,10 @@ export class WorkflowManager extends EventEmitter {
         runningCount: 0,
         doneCount: 0,
         errorCount: 0,
+        startedAtMs: startedAt.getTime(),
       },
       controller,
-      startedAt: new Date(),
+      startedAt,
       script,
       args,
       journal: [],
@@ -894,6 +896,7 @@ export class WorkflowManager extends EventEmitter {
           .slice(0, 40) || "workflow"
       : "";
     const runId = slug ? `${slug}-${generateRunId()}` : generateRunId();
+    const startedAt = new Date();
     return {
       runId,
       status: "running",
@@ -907,9 +910,10 @@ export class WorkflowManager extends EventEmitter {
         runningCount: 0,
         doneCount: 0,
         errorCount: 0,
+        startedAtMs: startedAt.getTime(),
       },
       controller: new AbortController(),
-      startedAt: new Date(),
+      startedAt,
       script,
       args,
       journal: [],
@@ -2136,6 +2140,7 @@ export class WorkflowManager extends EventEmitter {
       );
     }
     for (const entry of persistedJournal) entry.agentId = seededOwners.get(entry);
+    const startedAt = new Date();
     const managed: ManagedRun = {
       runId,
       status: "running",
@@ -2154,9 +2159,10 @@ export class WorkflowManager extends EventEmitter {
         // completes doesn't lose the prior spend — committed onAgentUsage
         // deltas accumulate on top of this rather than starting from scratch.
         tokenUsage: priorTokenUsage,
+        startedAtMs: startedAt.getTime(),
       }),
       controller,
-      startedAt: new Date(),
+      startedAt,
       // The (possibly edited) script + args become the run's own — persistRun()
       // writes them below, so a later resume of this run sees the edited script.
       script,

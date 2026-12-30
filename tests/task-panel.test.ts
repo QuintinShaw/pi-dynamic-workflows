@@ -3990,3 +3990,104 @@ it("sessionFileContainsEntry requires the complete record and rejects other subs
   );
   rmSync(dir, { recursive: true, force: true });
 });
+
+// ─── live elapsed time in the task panel ──────────────────────────────────────
+
+describe("task panel live elapsed time", () => {
+  const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+  const liveSnapshot = (startedAtMs: number) => ({
+    name: "wf",
+    phases: ["P1"],
+    currentPhase: "P1",
+    logs: [],
+    agents: [{ id: 1, label: "a", status: "running", phase: "P1" }],
+    agentCount: 1,
+    runningCount: 1,
+    doneCount: 0,
+    errorCount: 0,
+    startedAtMs,
+  });
+
+  it("shows elapsed time in the compact row for a live run", async () => {
+    const { renderPanel } = await import("../src/task-panel.js");
+    const snapshot = liveSnapshot(1_000_000);
+    const manager = {
+      listRuns: () => [{ runId: "r1", workflowName: "wf", status: "running", agents: snapshot.agents, logs: [] }],
+      getRun: () => ({ status: "running", snapshot }),
+    };
+    const lines = renderPanel(manager as never, theme as never, undefined, 1_102_000);
+    assert.ok(
+      lines.some((l) => l.includes("1m42s")),
+      `compact row should show elapsed time (got: ${lines.join(" | ")})`,
+    );
+  });
+
+  it("shows elapsed time in the detailed header for a live run", async () => {
+    const { renderPanelDetailed } = await import("../src/task-panel.js");
+    const snapshot = liveSnapshot(1_000_000);
+    const manager = {
+      listRuns: () => [{ runId: "r1", workflowName: "wf", status: "running", agents: snapshot.agents, logs: [] }],
+      getRun: () => ({ status: "running", snapshot }),
+    };
+    const lines = renderPanelDetailed(manager as never, theme as never, undefined, 8, 1_102_000);
+    assert.ok(
+      lines.some((l) => l.includes("1m42s")),
+      `detailed header should show elapsed time (got: ${lines.join(" | ")})`,
+    );
+  });
+
+  it("falls back to the persisted startedAt when the live snapshot has no clock", async () => {
+    const { renderPanel } = await import("../src/task-panel.js");
+    const snapshot = { ...liveSnapshot(0), startedAtMs: undefined };
+    const manager = {
+      listRuns: () => [
+        {
+          runId: "r1",
+          workflowName: "wf",
+          status: "running",
+          agents: snapshot.agents,
+          logs: [],
+          startedAt: new Date(1_000_000).toISOString(),
+        },
+      ],
+      getRun: () => ({ status: "running", snapshot }),
+    };
+    const lines = renderPanel(manager as never, theme as never, undefined, 1_102_000);
+    assert.ok(
+      lines.some((l) => l.includes("1m42s")),
+      `persisted startedAt should feed the counter (got: ${lines.join(" | ")})`,
+    );
+  });
+
+  it("ticks the compact panel while a run is active so elapsed keeps counting", async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const manager = new EventEmitter() as ReturnType<typeof EventEmitter> & {
+      getRun: (id: string) => unknown;
+      listRuns: () => unknown[];
+    };
+    const snapshot = liveSnapshot(1_000_000);
+    manager.listRuns = () => [
+      { runId: "r1", workflowName: "wf", status: "running", agents: snapshot.agents, logs: [] },
+    ];
+    manager.getRun = (id: string) => (id === "r1" ? { status: "running", snapshot } : undefined);
+
+    let factory:
+      | ((tui: { requestRender(): void }, theme: unknown) => { render(w: number): string[]; dispose?(): void })
+      | undefined;
+    const ui = {
+      setWidget: (_n: string, f: typeof factory) => {
+        factory = f;
+      },
+    };
+    let renders = 0;
+    mod.installTaskPanel(null, manager as never, ui as never);
+    const comp = factory?.({ requestRender: () => renders++ }, theme);
+    comp?.render(120);
+    t.mock.timers.tick(1000);
+    assert.ok(renders > 0, "compact mode must re-render on the tick so elapsed advances");
+    comp?.dispose?.();
+    const settled = renders;
+    t.mock.timers.tick(5000);
+    assert.equal(renders, settled, "dispose must clear the tick timer");
+  });
+});

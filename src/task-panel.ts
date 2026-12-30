@@ -26,6 +26,7 @@ import {
 import {
   aggregateAgentUsage,
   fmtCost,
+  fmtElapsed,
   fmtTokenSegment,
   shorten,
   statusIcon,
@@ -1513,7 +1514,25 @@ export function _getSessionDeliveryEndpointForTests(
   };
 }
 
-export function renderPanel(manager: WorkflowManager, theme: Theme, width?: number): string[] {
+/** Epoch ms a run's execution started: live snapshot first, persisted ISO fallback. */
+export function runStartedAtMs(
+  snapshot: Pick<WorkflowSnapshot, "startedAtMs"> | undefined,
+  startedAt?: string,
+): number | undefined {
+  if (snapshot?.startedAtMs !== undefined) return snapshot.startedAtMs;
+  if (typeof startedAt === "string") {
+    const parsed = Date.parse(startedAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+export function renderPanel(
+  manager: WorkflowManager,
+  theme: Theme,
+  width?: number,
+  now: number = Date.now(),
+): string[] {
   const all = manager.listRuns();
   const active = all.filter((r) => r.status === "running" || r.status === "paused");
   const pending = all.filter((r) => r.status !== "running" && r.status !== "paused" && r.pendingDelivery);
@@ -1525,7 +1544,9 @@ export function renderPanel(manager: WorkflowManager, theme: Theme, width?: numb
     const done = agents ? agents.filter((a) => a.status === "done").length : summary.done;
     const icon = r.status === "paused" ? "⏸" : "◆";
     const phase = live?.snapshot.currentPhase ? ` · ${live.snapshot.currentPhase}` : "";
-    return `  ${icon} ${r.workflowName}  ${done}/${agents?.length ?? summary.total} agents${phase}`;
+    const startedAtMs = runStartedAtMs(live?.snapshot, r.startedAt);
+    const elapsed = startedAtMs !== undefined ? ` · ⏱ ${fmtElapsed(now - startedAtMs)}` : "";
+    return `  ${icon} ${r.workflowName}  ${done}/${agents?.length ?? summary.total} agents${phase}${elapsed}`;
   });
   const pendingRows = pending.map((r) => `  ⏳ ${r.workflowName}  ${r.status}, result delivery pending`);
   // Finished runs leave this live panel but are kept in the navigator. Tell the
@@ -1696,6 +1717,8 @@ export function renderPanelDetailed(
     const runUsage = snap ? aggregateAgentUsage(agents) : summary.usage;
     sampleTokens(r.runId, runUsage.fresh + runUsage.cacheRead, now, runUsage.estimated);
     const rate = r.status === "running" ? tokensPerSecond(r.runId) : 0;
+    const startedAtMs = runStartedAtMs(snap, r.startedAt);
+    const elapsed = startedAtMs === undefined ? "" : `⏱ ${fmtElapsed(now - startedAtMs)}`;
     const meta = [
       `${done}/${snap ? agents.length : summary.total} agents`,
       snap?.currentPhase || "",
@@ -1703,6 +1726,7 @@ export function renderPanelDetailed(
       // (cost is only known once the run finalizes its usage.)
       usage?.cost ? fmtCost(usage.cost) : "",
       rate > 0 ? `${tokenRateIsEstimated(r.runId) ? "~" : ""}${Math.round(rate)} tok/s` : "",
+      elapsed,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -1763,15 +1787,15 @@ export function installTaskPanel(
       for (const ev of RUN_EVENTS) manager.on(ev, onEvent);
       const onRunEnd = ({ runId }: { runId: string }) => clearTokenSamples(runId);
       for (const ev of RUN_END_EVENTS) manager.on(ev, onRunEnd);
-      // In detailed mode, force a redraw every 2s while a run is active so the
-      // token/s rate keeps updating between sparse token events — and decays to 0
-      // when an agent stalls. Gated + unref'd so it costs nothing when idle.
+      // Force a redraw every second while a run is active: the live elapsed
+      // counter (both modes) must advance between progress events, and the
+      // detailed token/s rate must decay to 0 when an agent stalls. The active
+      // check runs first and the timer is unref'd so it costs nothing when idle
+      // (with zero workflows this ordering avoids ~43k pointless checks/day,
+      // audit2 #32).
       const timer = setInterval(() => {
-        // hasActiveRun() first: settings() is a synchronous disk read, and the
-        // tick (2s) always outlives its cache TTL — with zero workflows this
-        // ordering avoids ~43k pointless config reads/day (audit2 #32).
-        if (hasActiveRun() && settings().progressPanelMode === "detailed") tui.requestRender();
-      }, 2000);
+        if (hasActiveRun()) tui.requestRender();
+      }, 1000);
       (timer as { unref?: () => void }).unref?.();
       // Purely informational: it lists running runs and re-renders on events. To
       // open the navigator, the user runs /workflows (the panel takes no input).
