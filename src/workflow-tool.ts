@@ -427,11 +427,17 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
           display.complete(snapshot);
           throw new Error("Workflow was aborted");
         }
+        // The run failed (no abort terminal render): drop any live ticker the
+        // flushed frame may have armed before forwarding the error.
+        display.clear();
         throw error;
       }
 
       flushProgress(); // no stray timer may survive ANY exit, incl. this throw
       if (result.agentCount === 0) {
+        // No terminal render is produced for this rejection; clear the display
+        // so the frame flushed just above cannot keep ticking afterwards.
+        display.clear();
         throw new Error(
           "workflow scripts must call agent() at least once; this workflow declared phases but did not run any subagents",
         );

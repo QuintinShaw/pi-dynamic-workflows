@@ -1334,6 +1334,7 @@ export class WorkflowManager extends EventEmitter {
       // this window reachable for hung-then-abandoned agents).
       if (managed.status === "paused") {
         managed.result = result;
+        this.finalizeSnapshotDuration(managed, result.durationMs);
         // Fail-closed display: the drain's abandoned/slow siblings never get an
         // onAgentEnd post-abort — without this they would sit at "running"
         // forever on a settled, paused run (mirrors the catch-branch pause tail).
@@ -1345,6 +1346,7 @@ export class WorkflowManager extends EventEmitter {
 
       managed.status = "completed";
       managed.result = result;
+      this.finalizeSnapshotDuration(managed, result.durationMs);
       // Gated the same way as disk/lease below (see emitLive()): a stale
       // execution's "complete" would otherwise still deliver a result for a
       // run that's been superseded or deleted (e.g. background result
@@ -1370,6 +1372,7 @@ export class WorkflowManager extends EventEmitter {
       if (error instanceof WorkflowCheckpointSuspensionError && !managed.controller.signal.aborted) {
         managed.status = "paused";
         managed.error = undefined;
+        this.finalizeSnapshotDuration(managed);
         this.persistRun(managed);
         if (this.isCurrent(managed)) {
           this.releaseRunLease(managed);
@@ -1437,6 +1440,11 @@ export class WorkflowManager extends EventEmitter {
         managed.status = "failed";
       }
       managed.error = terminalError;
+      // Every status that ends the live phase (failed/aborted, a usage-limit
+      // pause, or an abort already announced by pause()/stop()) freezes the
+      // snapshot clock before listeners render it; already-stamped keeps its
+      // first value.
+      this.finalizeSnapshotDuration(managed);
       // Both branches gated via emitLive() (see its doc comment) — a stale
       // execution's "paused"/"error" is equally misleading once superseded.
       if (usageLimitPaused) {
@@ -1665,6 +1673,19 @@ export class WorkflowManager extends EventEmitter {
   }
 
   /**
+   * Freeze the in-memory snapshot's elapsed clock when the run leaves the live
+   * phase (completed, failed, aborted, stopped, paused). Live surfaces render
+   * elapsed only while `durationMs` is absent, so every transition that ends
+   * the live phase stamps it once; an already-stamped snapshot keeps the first
+   * value (e.g. stop() after pause()). The persisted record computes its own
+   * durationMs in writeRunToDisk.
+   */
+  private finalizeSnapshotDuration(managed: ManagedRun, durationMs?: number): void {
+    if (managed.snapshot.durationMs !== undefined) return;
+    managed.snapshot.durationMs = durationMs ?? Math.max(0, Date.now() - managed.startedAt.getTime());
+  }
+
+  /**
    * Persist immediately and synchronously. Cancels any pending throttled write
    * for this run first, so the write that lands is always the caller's current
    * (final) state — never superseded by a stale deferred write. Use this for
@@ -1830,6 +1851,7 @@ export class WorkflowManager extends EventEmitter {
     if (managed?.status !== "running") return false;
 
     managed.status = "paused";
+    this.finalizeSnapshotDuration(managed);
     this.abortForLifecycleControl(managed, "pause");
     this.emit("paused", { runId });
     // Persist the requested lifecycle state immediately, but retain the lease
@@ -2339,6 +2361,7 @@ export class WorkflowManager extends EventEmitter {
       // small leak in exactly the class this manager otherwise bounds.
       const hadNoPendingSettle = managed.status === "paused";
       managed.status = "aborted";
+      this.finalizeSnapshotDuration(managed);
       managed.error ??= new WorkflowError("workflow aborted", WorkflowErrorCode.WORKFLOW_ABORTED, {
         recoverable: true,
       });
